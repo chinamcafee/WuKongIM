@@ -23,6 +23,10 @@ var errWorkerServerConfig = errors.New("chat lifecycle worker server: invalid co
 
 const workerMaxDrainTimeout = 30 * time.Second
 
+// workerTrafficAdvanceCadence bounds due-work dispatch jitter without changing
+// the one-second login scheduler or coordinator/local primary-rate budgets.
+const workerTrafficAdvanceCadence = 10 * time.Millisecond
+
 // WorkerGeneration is the narrow lifecycle seam around the existing Engine.
 // Implementations must make Stop idempotent and must not bind their lifetime to
 // an individual HTTP request context. Done signals only after an unexpected
@@ -79,6 +83,10 @@ type WorkerServerConfig struct {
 	// ReportGrantFailure receives one bounded post-admission terminal event.
 	// Implementations must not retain raw errors or block normal grant handling.
 	ReportGrantFailure func(WorkerGrantFailureEvent)
+	// ReportHarnessFailure receives an identity-free notification after a valid
+	// current failure Snapshot or Checkpoint is selected. It runs outside the lifecycle lock
+	// and must only notify nonblockingly, never export diagnostics synchronously.
+	ReportHarnessFailure func()
 }
 
 // WorkerGrantFailureEvent is the identity-free diagnostic emitted even when
@@ -93,12 +101,13 @@ type WorkerGrantFailureEvent struct {
 
 // WorkerServer hosts only the authenticated chat-lifecycle worker protocol.
 type WorkerServer struct {
-	tokenHash          [sha256.Size]byte
-	factory            WorkerGenerationFactory
-	drainTimeout       time.Duration
-	now                func() time.Time
-	reportGrantFailure func(WorkerGrantFailureEvent)
-	mux                *http.ServeMux
+	tokenHash            [sha256.Size]byte
+	factory              WorkerGenerationFactory
+	drainTimeout         time.Duration
+	now                  func() time.Time
+	reportGrantFailure   func(WorkerGrantFailureEvent)
+	reportHarnessFailure func()
+	mux                  *http.ServeMux
 
 	mu               sync.Mutex
 	phase            WorkerPhase
@@ -153,14 +162,15 @@ func NewWorkerServer(config WorkerServerConfig) (*WorkerServer, error) {
 		config.Now = time.Now
 	}
 	server := &WorkerServer{
-		tokenHash:          sha256.Sum256([]byte(config.ControlToken)),
-		factory:            config.Factory,
-		drainTimeout:       config.DrainTimeout,
-		now:                config.Now,
-		reportGrantFailure: config.ReportGrantFailure,
-		mux:                http.NewServeMux(),
-		phase:              WorkerPhaseUnassigned,
-		unexpectedExit:     make(chan struct{}),
+		tokenHash:            sha256.Sum256([]byte(config.ControlToken)),
+		factory:              config.Factory,
+		drainTimeout:         config.DrainTimeout,
+		now:                  config.Now,
+		reportGrantFailure:   config.ReportGrantFailure,
+		reportHarnessFailure: config.ReportHarnessFailure,
+		mux:                  http.NewServeMux(),
+		phase:                WorkerPhaseUnassigned,
+		unexpectedExit:       make(chan struct{}),
 	}
 	server.routes()
 	return server, nil
@@ -460,6 +470,10 @@ func (s *WorkerServer) handleSnapshot(response http.ResponseWriter, request *htt
 	if s.phase == WorkerPhaseFinal {
 		final := s.final
 		s.mu.Unlock()
+		if s.reportHarnessFailure != nil && final.Harness.Failures > 0 &&
+			validWorkerSnapshot(final) && request.Context().Err() == nil {
+			s.reportHarnessFailure()
+		}
 		writeWorkerJSON(response, http.StatusOK, final)
 		return
 	}
@@ -493,6 +507,9 @@ func (s *WorkerServer) handleSnapshot(response http.ResponseWriter, request *htt
 		writeWorkerError(response, http.StatusInternalServerError, WorkerErrorRuntimeFailure)
 		return
 	}
+	if s.reportHarnessFailure != nil && snapshot.Harness.Failures > 0 && request.Context().Err() == nil {
+		s.reportHarnessFailure()
+	}
 	writeWorkerJSON(response, http.StatusOK, snapshot)
 }
 
@@ -512,6 +529,19 @@ func (s *WorkerServer) handleCheckpoint(response http.ResponseWriter, request *h
 		return
 	}
 	generation := s.generation
+	if checkpoint.PauseSessionExpiry {
+		pauser, supported := generation.(interface{ pausePlannedSessionExpiry() })
+		if !supported {
+			s.mu.Unlock()
+			writeWorkerError(response, http.StatusConflict, WorkerErrorInvalidState)
+			return
+		}
+		if request.Context().Err() != nil {
+			s.mu.Unlock()
+			return
+		}
+		pauser.pausePlannedSessionExpiry()
+	}
 	control := workerControlState{generation: generation, phase: s.phase, fence: checkpoint.WorkerFence}
 	s.mu.Unlock()
 
@@ -535,6 +565,9 @@ func (s *WorkerServer) handleCheckpoint(response http.ResponseWriter, request *h
 	if !validWorkerSnapshot(snapshot) {
 		writeWorkerError(response, http.StatusInternalServerError, WorkerErrorRuntimeFailure)
 		return
+	}
+	if s.reportHarnessFailure != nil && snapshot.Harness.Failures > 0 && request.Context().Err() == nil {
+		s.reportHarnessFailure()
 	}
 	writeWorkerJSON(response, http.StatusOK, snapshot)
 }
@@ -1008,16 +1041,23 @@ func sumWorkerGrantCounts(counts WorkerGrantCounts) (uint64, bool) {
 	return total + counts.Worker2, true
 }
 
+// validWorkerMessageSnapshot preserves deadline coverage as nested subsets of original attempts.
+func validWorkerMessageSnapshot(messages WorkerMessageSnapshot) bool {
+	return messages.FirstAttemptFailures <= messages.FirstAttempts &&
+		messages.FirstAttemptTimeouts <= messages.FirstAttemptDeadlineResolved &&
+		messages.FirstAttemptDeadlineResolved <= messages.FirstAttemptDeadlines &&
+		messages.FirstAttemptDeadlines <= messages.FirstAttempts
+}
+
 func validWorkerSnapshot(snapshot WorkerSnapshot) bool {
-	terminal, terminalOK := snapshot.Messages.TerminalReasons.total()
-	if snapshot.Messages.FirstAttemptFailures > snapshot.Messages.FirstAttempts || !terminalOK || terminal != snapshot.Messages.Terminal {
+	if !validWorkerHotThresholds(snapshot) {
 		return false
 	}
-	thresholds := snapshot.Sync.Thresholds
-	if thresholds != (LatencyThresholdCounters{}) &&
-		(thresholds.P99Limit <= 0 || thresholds.P999Limit < thresholds.P99Limit ||
-			thresholds.AboveP99 > thresholds.Count || thresholds.AboveP999 > thresholds.AboveP99 ||
-			thresholds.Above10Seconds > thresholds.AboveP999) {
+	terminal, terminalOK := snapshot.Messages.TerminalReasons.total()
+	if !validWorkerMessageSnapshot(snapshot.Messages) || !terminalOK || terminal != snapshot.Messages.Terminal {
+		return false
+	}
+	if !validWorkerSyncThresholds(snapshot.Sync) {
 		return false
 	}
 	if len(snapshot.Evidence.Classes) > int(FailureClassHarness) {
@@ -1109,11 +1149,16 @@ func writeWorkerJSON(response http.ResponseWriter, status int, value any) {
 
 type engineWorkerGenerationFactory struct {
 	// benchToken stays in the worker process and never enters assignments or reports.
-	benchToken        string
-	clock             SessionClock
-	newSessionFactory func(WorkerAssignment) (SessionClientFactory, error)
-	newSyncer         func(WorkerAssignment) (ConversationSyncer, error)
-	newTicker         func(time.Duration) workerGenerationTicker
+	benchToken                       string
+	enableDriverDiagnostics          bool
+	enableDriverAdmissionDiagnostics bool
+	enableAttemptLinkDiagnostics     bool
+	driverCPUClockProbe              func() DriverCPUClockSample
+	driverCPUReports                 chan<- DriverCPUReport
+	clock                            SessionClock
+	newSessionFactory                func(WorkerAssignment) (SessionClientFactory, error)
+	newSyncer                        func(WorkerAssignment) (ConversationSyncer, error)
+	newTicker                        func(time.Duration) workerGenerationTicker
 }
 
 // NewEngineWorkerGenerationFactory composes the existing deterministic models,
@@ -1123,7 +1168,26 @@ func NewEngineWorkerGenerationFactory(benchToken string) WorkerGenerationFactory
 	return engineWorkerGenerationFactory{benchToken: benchToken}
 }
 
+// NewEngineWorkerGenerationFactoryWithDriverDiagnostics enables bounded local
+// driver timing. Its extra clock reads are a diagnostic confound, not a gate.
+func NewEngineWorkerGenerationFactoryWithDriverDiagnostics(benchToken string) WorkerGenerationFactory {
+	return engineWorkerGenerationFactory{benchToken: benchToken, enableDriverDiagnostics: true}
+}
+
+// NewEngineWorkerGenerationFactoryWithAttemptLinkDiagnostics enables the
+// independent first-late prefix and optionally the existing driver sidecar.
+func NewEngineWorkerGenerationFactoryWithAttemptLinkDiagnostics(token string, driver bool) WorkerGenerationFactory {
+	return engineWorkerGenerationFactory{benchToken: token, enableDriverDiagnostics: driver, enableAttemptLinkDiagnostics: true}
+}
+
 func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerGeneration, error) {
+	// CPU observation stays one explicit pair. Independent SDK observation also
+	// requires its driver parent before constructing runtime collaborators.
+	if (f.driverCPUClockProbe != nil) != (f.driverCPUReports != nil) ||
+		(f.driverCPUClockProbe != nil && !f.enableDriverDiagnostics) ||
+		(f.enableDriverAdmissionDiagnostics && !f.enableDriverDiagnostics) {
+		return nil, errWorkerServerConfig
+	}
 	if !validWorkerAssignment(assignment) || assignment.Generation > maxLogicalGeneration {
 		return nil, errWorkerServerConfig
 	}
@@ -1161,10 +1225,12 @@ func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerG
 		return nil, err
 	}
 	verifier, err := NewVerifier(traffic, VerifierConfig{
-		PendingCapacity:     limits.pending,
-		SequenceCapacity:    limits.sequence,
-		CorrelationCapacity: limits.correlation,
-		CorrelationDeadline: config.Thresholds.Latency.SingleAnomaly,
+		HotLatency:                   config.Thresholds.Latency.HotSendACK,
+		PendingCapacity:              limits.pending,
+		SequenceCapacity:             limits.sequence,
+		CorrelationCapacity:          limits.correlation,
+		CorrelationDeadline:          config.Thresholds.Latency.SingleAnomaly,
+		EnableAttemptLinkDiagnostics: f.enableAttemptLinkDiagnostics,
 	}, evidence)
 	if err != nil {
 		return nil, err
@@ -1176,10 +1242,32 @@ func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerG
 	newSessionFactory := f.newSessionFactory
 	if newSessionFactory == nil {
 		newSessionFactory = func(assignment WorkerAssignment) (SessionClientFactory, error) {
-			gatewayAddress := assignment.Config.Observation.GatewayTCPAddrs[int(assignment.WorkerID)%len(assignment.Config.Observation.GatewayTCPAddrs)]
+			gateways := append([]string(nil), assignment.Config.Observation.GatewayTCPAddrs...)
+			workerID, workerCount := assignment.WorkerID, assignment.WorkerCount
+			gatewayAddress := gateways[workerID%uint64(len(gateways))]
 			return engineWorkerSessionFactory{
 				address: gatewayAddress, ackTimeout: assignment.Config.Thresholds.Latency.SingleAnomaly,
-				runID: assignment.RunID, assignmentID: assignment.AssignmentID,
+				gatewayForUID: func(uid string) (string, error) {
+					index, ok := identity.IndexFromUID(uid)
+					owner, _ := identity.Owner(index)
+					if !ok || owner != workerID {
+						return "", errWorkerServerConfig
+					}
+					group, ordinal, member, err := catalog.GroupForMemberIndex(index)
+					if err != nil {
+						return "", errWorkerServerConfig
+					}
+					if !member {
+						return gatewayAddress, nil
+					}
+					// Keep the original member-ordinal gateway projection while
+					// its driver owns an aligned roster for sampled verification.
+					// Catalog/member bounds cap this virtual index below 200M.
+					originalIndex := group.Index + uint64(ordinal)*uint64(catalog.Count())
+					return gateways[(originalIndex%workerCount)%uint64(len(gateways))], nil
+				},
+				enableAttemptLinkDiagnostics: f.enableAttemptLinkDiagnostics,
+				runID:                        assignment.RunID, assignmentID: assignment.AssignmentID,
 				tokens: target.NewClient(target.Config{APIAddrs: assignment.Config.Observation.APIAddrs, Token: f.benchToken, HTTPClient: &http.Client{Timeout: 5 * time.Second}}),
 			}, nil
 		}
@@ -1191,7 +1279,10 @@ func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerG
 	newSyncer := f.newSyncer
 	if newSyncer == nil {
 		newSyncer = func(assignment WorkerAssignment) (ConversationSyncer, error) {
-			return target.NewClient(target.Config{APIAddrs: assignment.Config.Observation.APIAddrs}), nil
+			return &workerConversationSyncer{
+				next:      target.NewClient(target.Config{APIAddrs: assignment.Config.Observation.APIAddrs}),
+				admission: make(chan struct{}, workerFullSyncConcurrency),
+			}, nil
 		}
 	}
 	syncer, err := newSyncer(assignment)
@@ -1227,11 +1318,15 @@ func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerG
 	}
 	engine, err := NewEngine(EngineConfig{
 		Clock: clock, Sessions: sessions, Schedule: schedule, Graph: graph, Traffic: traffic,
-		Generator: generator, Retry: retry, Verifier: verifier, Evidence: evidence,
+		EnableDriverDiagnostics:          f.enableDriverDiagnostics,
+		EnableDriverAdmissionDiagnostics: f.enableDriverAdmissionDiagnostics,
+		DriverCPUClockProbe:              f.driverCPUClockProbe,
+		Generator:                        generator, Retry: retry, Verifier: verifier, Evidence: evidence,
 		WorkerID: assignment.WorkerID, WorkerCount: assignment.WorkerCount,
 		CommandCapacity: limits.command, WorkCapacity: limits.work, RetryCapacity: limits.retry,
 		InflightCapacity: limits.inflight, MaxWorkPerAdvance: limits.maxWork,
-		AttemptTimeout:            config.Thresholds.Latency.HotSendACK.P999,
+		AttemptTimeout:            config.Thresholds.Latency.hotAttemptTimeout(),
+		FirstAttemptTimeout:       config.Thresholds.Latency.FirstAttemptTimeout,
 		ColdAttemptTimeout:        config.Thresholds.Latency.Cold.P999,
 		ActivityEligibilityWindow: config.Thresholds.Latency.SustainedBreachWindow,
 	})
@@ -1250,8 +1345,17 @@ func (f engineWorkerGenerationFactory) New(assignment WorkerAssignment) (WorkerG
 	if err != nil {
 		return nil, err
 	}
+	var cpuReport DriverCPUReport
+	if f.driverCPUReports != nil {
+		cpuReport = DriverCPUReport{
+			RunHash: hashReportValue(assignment.RunID), AssignmentHash: hashReportValue(assignment.AssignmentID),
+			WorkerID: assignment.WorkerID,
+		}
+	}
 	return &engineWorkerGeneration{
 		engine: engine, verifier: verifier, evidence: evidence,
+		driverCPUReports: f.driverCPUReports,
+		driverCPUReport:  cpuReport,
 		// The reviewed no-migration profile uses this validated continuous table.
 		// A migration-aware coordinator must inject its copied live mapping.
 		lifecycleSlots: lifecycleSlots,
@@ -1388,7 +1492,11 @@ type engineWorkerSessionFactory struct {
 	runID        string
 	assignmentID string
 	address      string
-	ackTimeout   time.Duration
+	// gatewayForUID decouples fixed roster ownership from product-node placement.
+	// Nil retains the direct single-endpoint adapter used by connected tests.
+	gatewayForUID                func(string) (string, error)
+	ackTimeout                   time.Duration
+	enableAttemptLinkDiagnostics bool
 }
 
 func (f engineWorkerSessionFactory) NewSession(ctx context.Context, uid, token string) (SessionClient, error) {
@@ -1397,6 +1505,14 @@ func (f engineWorkerSessionFactory) NewSession(ctx context.Context, uid, token s
 	}
 	if f.tokens == nil {
 		return nil, errWorkerServerConfig
+	}
+	address := f.address
+	if f.gatewayForUID != nil {
+		var err error
+		address, err = f.gatewayForUID(uid)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Repeated and returning logins upsert the same credential without retaining
 	// an unbounded history of prepared UIDs. APP/slave matches the WKProto client.
@@ -1416,9 +1532,10 @@ func (f engineWorkerSessionFactory) NewSession(ctx context.Context, uid, token s
 	}
 
 	client, err := wkproto.NewClient(wkproto.ClientConfig{
-		Addr: f.address, Token: token,
+		Addr: address, Token: token, EnableAttemptLinkDiagnostics: f.enableAttemptLinkDiagnostics,
 		OperationTimeout: 5 * time.Second, AckTimeout: f.ackTimeout,
-		SendQueueCapacity: 32, MaxInflight: 32, ReadBufferSize: 64 << 10, FrameBufferSize: 32,
+		// Large frames grow on demand; each online user initially retains only 8KiB.
+		SendQueueCapacity: 32, MaxInflight: 32, ReadBufferSize: 8 << 10, FrameBufferSize: 32,
 	})
 	if err != nil {
 		return nil, err
@@ -1431,6 +1548,11 @@ type engineWorkerGeneration struct {
 	verifier       *Verifier
 	evidence       *EvidenceRecorder
 	lifecycleSlots LifecycleSlotAssignment
+	// driverCPUReport retains only an anonymous immutable fence. Publication
+	// never waits for exporter IO, and its once belongs to this assignment.
+	driverCPUReports    chan<- DriverCPUReport
+	driverCPUReport     DriverCPUReport
+	driverCPUReportOnce sync.Once
 	// onlineTarget and trafficDemand are immutable O(1) tick inputs derived
 	// from the assignment; coordinator snapshots are never used by the latch.
 	onlineTarget   int
@@ -1439,6 +1561,9 @@ type engineWorkerGeneration struct {
 	generation     uint64
 	clock          SessionClock
 	newTicker      func(time.Duration) workerGenerationTicker
+	// advanceMu serializes clock sampling with worker advances and external
+	// grants, preventing a waiting call from admitting an older sampled instant.
+	advanceMu sync.Mutex
 
 	mu      sync.Mutex
 	started bool
@@ -1470,14 +1595,29 @@ func (g *engineWorkerGeneration) Start(_ context.Context) error {
 
 func (g *engineWorkerGeneration) runTicks(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
-	ticker := g.newTicker(time.Second)
+	cadence := time.Second
+	if g.externalGrants {
+		cadence = workerTrafficAdvanceCadence
+	}
+	ticker := g.newTicker(cadence)
 	if ticker == nil {
 		g.terminateFromTick(errWorkerServerConfig)
 		return
 	}
 	defer ticker.Stop()
+	lastStep := g.clock.Now()
 	for ticker.Wait(ctx) {
-		if err := g.step(ctx, g.clock.Now()); err != nil {
+		g.advanceMu.Lock()
+		now := g.clock.Now()
+		var err error
+		if !g.externalGrants || now.Before(lastStep) || now.Sub(lastStep) >= time.Second {
+			err = g.step(ctx, now)
+			lastStep = now // Rebase delayed ticks; never replay missed login budgets.
+		} else {
+			_, err = g.engine.AdvanceContext(ctx, now)
+		}
+		g.advanceMu.Unlock()
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -1542,7 +1682,9 @@ func (g *engineWorkerGeneration) ApplyGrant(ctx context.Context, released uint64
 	if !g.externalGrants || !g.trafficReady.Load() {
 		return WorkerGrantApplication{}, errWorkerServerConfig
 	}
+	g.advanceMu.Lock()
 	result, err := g.engine.ApplyGrant(ctx, g.clock.Now(), released)
+	g.advanceMu.Unlock()
 	if runtimeFailureTerminatesGeneration(err) {
 		g.terminateFromExternal(err)
 	}
@@ -1558,6 +1700,10 @@ func (g *engineWorkerGeneration) ApproveLifecycleReheat(ctx context.Context, ite
 }
 
 func (g *engineWorkerGeneration) TrafficReady() bool { return g.trafficReady.Load() }
+
+func (g *engineWorkerGeneration) pausePlannedSessionExpiry() {
+	g.engine.sessions.pausePlannedExpiry()
+}
 
 func (g *engineWorkerGeneration) Checkpoint(ctx context.Context) (WorkerSnapshot, error) {
 	return g.workerSnapshot(ctx)
@@ -1576,7 +1722,10 @@ func (g *engineWorkerGeneration) Drain(ctx context.Context) error {
 				return err
 			}
 		}
-		if _, err := g.engine.AdvanceContext(ctx, g.clock.Now()); err != nil {
+		g.advanceMu.Lock()
+		_, err := g.engine.AdvanceContext(ctx, g.clock.Now())
+		g.advanceMu.Unlock()
+		if err != nil {
 			return err
 		}
 		select {
@@ -1590,6 +1739,7 @@ func (g *engineWorkerGeneration) Drain(ctx context.Context) error {
 func (g *engineWorkerGeneration) Stop() {
 	g.stopTicks()
 	_ = g.engine.Stop()
+	g.publishDriverCPUReport()
 	g.finish(nil)
 }
 
@@ -1615,6 +1765,7 @@ func (g *engineWorkerGeneration) cancelTicks() <-chan struct{} {
 // terminateFromTick never joins tickDone because it runs on that goroutine.
 func (g *engineWorkerGeneration) terminateFromTick(err error) {
 	_ = g.engine.Stop()
+	g.publishDriverCPUReport()
 	g.finish(err)
 }
 
@@ -1626,6 +1777,7 @@ func (g *engineWorkerGeneration) terminateFromExternal(err error) {
 	if done != nil {
 		<-done
 	}
+	g.publishDriverCPUReport()
 	g.finish(err)
 }
 
@@ -1648,6 +1800,8 @@ func (g *engineWorkerGeneration) workerSnapshot(ctx context.Context) (WorkerSnap
 	}
 	return WorkerSnapshot{
 		Generation: engine.Generation, WorkerID: engine.WorkerID, WorkerCount: engine.WorkerCount,
+		DriverDiagnostics:      runtime.DriverDiagnostics,
+		AttemptLinkDiagnostics: runtime.AttemptLinkDiagnostics,
 		Sessions: WorkerSessionSnapshot{
 			Target: engine.OnlineTarget, Online: engine.Online, Starting: engine.LoginStarting, Closing: engine.Closing, TrafficReady: engine.TrafficReady,
 			PlannedNew: engine.LoginPlannedNew, PlannedReturning: engine.LoginPlannedReturning,
@@ -1665,7 +1819,10 @@ func (g *engineWorkerGeneration) workerSnapshot(ctx context.Context) (WorkerSnap
 		Messages: WorkerMessageSnapshot{
 			Sent: verification.Sent, SendAttempts: verification.Attempts, SendAcknowledged: verification.Acknowledged,
 			FirstAttempts: verification.FirstAttempts, FirstAttemptFailures: firstAttemptFailures,
-			SendRejected: verification.SendackRejections, Received: verification.Received,
+			FirstAttemptDeadlines:        verification.FirstAttemptDeadlines,
+			FirstAttemptDeadlineResolved: verification.FirstAttemptDeadlineResolved,
+			FirstAttemptTimeouts:         verification.FirstAttemptTimeouts,
+			SendRejected:                 verification.SendackRejections, Received: verification.Received,
 			ReceiveAcknowledged: verification.ReceiveAcknowledged, ReceiveAckFailures: verification.ReceiveAckFailures,
 			RetryAttempts: verification.RetryAttempts, Terminal: verification.Terminal,
 			TerminalReasons: verification.TerminalReasons,
@@ -1683,6 +1840,7 @@ func (g *engineWorkerGeneration) workerSnapshot(ctx context.Context) (WorkerSnap
 			Thresholds: engine.ConversationSyncThresholds,
 		},
 		HotSendackLatency:             verification.HotSendackLatency,
+		HotSendackThresholds:          verification.HotSendackThresholds,
 		ColdFirstCreateSendackLatency: verification.ColdFirstCreateSendackLatency,
 		LifecycleReheatSendackLatency: verification.LifecycleReheatSendackLatency,
 		RecvackLatency:                verification.RecvackLatency,

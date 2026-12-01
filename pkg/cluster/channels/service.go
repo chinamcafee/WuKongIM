@@ -16,6 +16,7 @@ import (
 	channeltransport "github.com/WuKongIM/WuKongIM/pkg/channel/transport"
 	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	nodetransport "github.com/WuKongIM/WuKongIM/pkg/transport"
 )
 
@@ -320,12 +321,19 @@ type Service struct {
 	forward              ForwardClient
 	store                channelstore.Factory
 	metaCache            channelMetaCache
-	// metaApplyLocks serialize complete metadata application per channel shard.
-	// They prevent a delayed cached apply from following a newer explicit apply.
-	metaApplyLocks [channelMetaApplyLockCount]sync.Mutex
+	// metaApplyLocks serialize complete application only for the same Channel.
+	// Shard guards never remain held across runtime activation or recovery.
+	metaApplyLocks [channelMetaApplyLockCount]channelMetaApplyShard
 	observer       any
 	migration      *MigrationStore
 	goroutines     *goruntimeregistry.Registry
+}
+
+// channelMetaApplyShard retains only active Channel applications. Each closed
+// notification releases same-Channel waiters; idle identities are not retained.
+type channelMetaApplyShard struct {
+	sync.Mutex
+	active map[ch.ChannelID]chan struct{}
 }
 
 // NewService creates a Service from cfg.
@@ -379,7 +387,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	ensurer, _ := cfg.MetaSource.(ChannelMetaEnsurer)
 	commitRefresh, _ := cfg.QuorumLog.(replication.CommittedReplicaRefresher)
-	return &Service{willReceiptReads: make(chan struct{}, willReceiptConcurrent), mqttConsumerReads: make(chan struct{}, mqttConsumerConcurrent), mqttRepairReceivers: make(chan struct{}, mqttRepairConcurrent), mqttRepairDonors: make(chan struct{}, mqttRepairConcurrent), mqttCopyCoordinators: make(chan struct{}, mqttCopyConcurrent), mqttCopyReceivers: make(chan struct{}, mqttCopyConcurrent), persistedReads: make(chan struct{}, persistedConversationReadBatches), replicaStore: replicaStore, replicaCommitRefresh: commitRefresh, runtime: combined, localNode: cfg.LocalNode, metaSource: cfg.MetaSource, ensurer: ensurer, forward: cfg.Forward, store: cfg.Store, observer: cfg.Observer, migration: cfg.MigrationStore, goroutines: cfg.Goroutines}, nil
+	return &Service{willReceiptReads: make(chan struct{}, willReceiptConcurrent), mqttConsumerReads: make(chan struct{}, mqttConsumerConcurrent), mqttRepairReceivers: make(chan struct{}, mqttRepairConcurrent), mqttRepairDonors: make(chan struct{}, mqttRepairConcurrent), mqttCopyCoordinators: make(chan struct{}, mqttCopyConcurrent), mqttCopyReceivers: make(chan struct{}, mqttCopyConcurrent), persistedReads: make(chan struct{}, persistedConversationReadBatches), replicaStore: replicaStore, replicaCommitRefresh: commitRefresh, runtime: combined, localNode: cfg.LocalNode, metaSource: cfg.MetaSource, ensurer: ensurer, forward: cfg.Forward, store: cfg.Store, observer: cfg.Observer, migration: cfg.MigrationStore, goroutines: cfg.Goroutines, metaCache: channelMetaCache{canReload: appendMetaReloadability(cfg.MetaSource)}}, nil
 }
 
 // Runtime returns the Channel public cluster surface.
@@ -432,7 +440,11 @@ func (s *Service) AppendBatch(ctx context.Context, req ch.AppendBatchRequest) (c
 		}
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
+		phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 		meta, err := s.resolvePreparedAppendMeta(ctx, req.ChannelID, req.ExpectedChannelEpoch, req.ExpectedLeaderEpoch, req.ExpectedRouteGeneration, req.CommitMode)
+		if phase != nil {
+			phase.End(rpctrace.ResultFor(err))
+		}
 		if err != nil {
 			return ch.AppendBatchResult{}, err
 		}
@@ -1650,7 +1662,11 @@ func (s *Service) appendWithMeta(ctx context.Context, req ch.AppendRequest, meta
 
 func (s *Service) appendBatchOnce(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error, ch.Meta, bool) {
 	started := time.Now()
+	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 	meta, ok, usedCache, err := s.resolveAppendMetaCached(ctx, req.ChannelID)
+	if phase != nil {
+		phase.End(rpctrace.ResultFor(err))
+	}
 	s.observeAppendStage("meta_resolve", err, time.Since(started))
 	if err != nil {
 		return ch.AppendBatchResult{}, err, meta, usedCache
@@ -1661,7 +1677,11 @@ func (s *Service) appendBatchOnce(ctx context.Context, req ch.AppendBatchRequest
 
 func (s *Service) appendBatchFresh(ctx context.Context, req ch.AppendBatchRequest) (ch.AppendBatchResult, error) {
 	started := time.Now()
+	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaResolve)
 	meta, ok, err := s.resolveAppendMetaFresh(ctx, req.ChannelID)
+	if phase != nil {
+		phase.End(rpctrace.ResultFor(err))
+	}
 	s.observeAppendStage("meta_resolve", err, time.Since(started))
 	if err != nil {
 		return ch.AppendBatchResult{}, err
@@ -1695,7 +1715,11 @@ func (s *Service) appendBatchWithMeta(ctx context.Context, req ch.AppendBatchReq
 			return res, err
 		}
 		started := time.Now()
+		phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelMetaApply)
 		err := s.applyAppendMeta(ctx, meta, req.ExpectedRouteGeneration)
+		if phase != nil {
+			phase.End(rpctrace.ResultFor(err))
+		}
 		s.observeAppendStage("meta_apply", err, time.Since(started))
 		if err != nil {
 			return ch.AppendBatchResult{}, err
@@ -1705,7 +1729,17 @@ func (s *Service) appendBatchWithMeta(ctx context.Context, req ch.AppendBatchReq
 		}
 	}
 	started := time.Now()
+	phase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelRuntimeAppend)
 	res, err := s.runtime.AppendBatch(ctx, req)
+	if phase != nil {
+		if err != nil {
+			phase.End(rpctrace.ResultFor(err))
+		} else {
+			// The synchronous observer keeps shared work scoped to each original
+			// caller's aligned items; a sibling error is not a batch error.
+			phase.EndItems(len(res.Items), func(i int) rpctrace.Result { return rpctrace.ResultFor(res.Items[i].Err) })
+		}
+	}
 	s.observeAppendStage("runtime_append", err, time.Since(started))
 	return res, err
 }
@@ -1787,13 +1821,16 @@ func (s *Service) applyRuntimeMetaContext(ctx context.Context, meta ch.Meta, aut
 // applyRequestMetaContext applies fresh authoritative metadata for one
 // request-owned call (MQTT source/replay/anchor/retirement, Will receipts and
 // prepared appends). Concurrent requests on one Channel contend for the same
-// shard lock, so it waits within the caller's deadline instead of failing as
-// not ready. Without a deadline it yields like the migration apply.
+// application ownership, so it waits within the caller's deadline instead of
+// failing as not ready. Without a deadline it yields like the migration apply.
 func (s *Service) applyRequestMetaContext(ctx context.Context, meta ch.Meta) error {
 	return s.applyRuntimeMetaWith(ctx, meta, true, true, true)
 }
 
 func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, authoritative, bounded, wait bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
@@ -1814,21 +1851,34 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 	if !validAppendMetaIdentity(meta.ID, meta) {
 		return apply(meta)
 	}
-	lock := &s.metaApplyLocks[channelMetaApplyLockIndex(meta.ID)]
-	if bounded {
-		if !lockWithinDeadline(ctx, lock, wait) {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return ch.ErrNotReady
+	shard := &s.metaApplyLocks[channelMetaApplyLockIndex(meta.ID)]
+	if !shard.acquire(ctx, meta.ID, bounded, wait) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	} else {
-		lock.Lock()
+		return ch.ErrNotReady
 	}
-	defer lock.Unlock()
+	defer shard.release(meta.ID)
 
+	cold, readStarted, ok := s.metaCache.pin(meta.ID)
+	if !ok {
+		return ch.ErrNotReady
+	}
+	defer s.metaCache.unpin(meta.ID)
+	if cold {
+		current, err := s.readEvictedAppendMeta(ctx, meta.ID)
+		if err != nil {
+			return err
+		}
+		if !sameCompleteAppendMeta(current, meta) {
+			return ch.ErrStaleMeta
+		}
+	}
 	candidate := cloneMeta(meta)
-	selected, _ := s.metaCache.preferCurrent(meta.ID, candidate)
+	selected, ok := s.metaCache.selectForApply(meta.ID, candidate, readStarted)
+	if !ok {
+		return ch.ErrStaleMeta
+	}
 	if err := apply(selected); err != nil {
 		return err
 	}
@@ -1836,9 +1886,58 @@ func (s *Service) applyRuntimeMetaWith(ctx context.Context, meta ch.Meta, author
 		// Keep the original authoritative candidate as provenance. A retained
 		// newer floor selected for runtime safety must not impersonate an exact
 		// refresh and reactivate an invalidated cache entry.
-		s.metaCache.installIfNewer(candidate.ID, candidate)
+		s.metaCache.installIfNewer(candidate.ID, candidate, readStarted)
 	}
 	return nil
+}
+
+// acquire keeps shard ownership short and waits only for the requested Channel.
+// Migration calls still yield immediately; request-owned waits keep their deadline.
+func (s *channelMetaApplyShard) acquire(ctx context.Context, id ch.ChannelID, bounded, wait bool) bool {
+	for {
+		if bounded {
+			if ctx.Err() != nil || !lockWithinDeadline(ctx, &s.Mutex, wait) {
+				return false
+			}
+		} else {
+			s.Lock()
+		}
+		done := s.active[id]
+		if done == nil {
+			if s.active == nil {
+				s.active = make(map[ch.ChannelID]chan struct{})
+			}
+			s.active[id] = make(chan struct{})
+			s.Unlock()
+			return true
+		}
+		s.Unlock()
+		if !bounded {
+			<-done
+			continue
+		}
+		if _, ok := ctx.Deadline(); !wait || !ok {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-done:
+		}
+	}
+}
+
+// release publishes completion after runtime application and cache provenance
+// are settled. Clearing an empty map also releases its high-water allocation.
+func (s *channelMetaApplyShard) release(id ch.ChannelID) {
+	s.Lock()
+	done := s.active[id]
+	delete(s.active, id)
+	if len(s.active) == 0 {
+		s.active = nil
+	}
+	close(done)
+	s.Unlock()
 }
 
 // lockWithinDeadline acquires lock without blocking past ctx. It polls with a
@@ -1902,16 +2001,58 @@ func (s *Service) resolveAppendMetaCached(ctx context.Context, id ch.ChannelID) 
 }
 
 func (s *Service) resolveAppendMetaFresh(ctx context.Context, id ch.ChannelID) (ch.Meta, bool, error) {
-	meta, ok, err := s.resolveAppendMeta(ctx, id)
+	if s.ensurer == nil && s.metaSource == nil {
+		return ch.Meta{}, false, nil
+	}
+	cold, readStarted, pinned := s.metaCache.pin(id)
+	if !pinned {
+		return ch.Meta{}, false, ch.ErrNotReady
+	}
+	defer s.metaCache.unpin(id)
+	meta, ok, err := s.loadAppendMeta(ctx, id, cold)
 	if err != nil || !ok {
 		return meta, ok, err
 	}
 	var freshEnough bool
-	meta, freshEnough = s.metaCache.selectResolved(id, meta)
+	meta, freshEnough = s.metaCache.selectResolved(id, meta, readStarted)
 	if !freshEnough {
 		return meta, true, ch.ErrStaleMeta
 	}
 	return meta, ok, nil
+}
+
+func (s *Service) loadAppendMeta(ctx context.Context, id ch.ChannelID, cold bool) (ch.Meta, bool, error) {
+	if !cold {
+		return s.resolveAppendMeta(ctx, id)
+	}
+	meta, err := s.readEvictedAppendMeta(ctx, id)
+	if s.ensurer == nil || !channelErrorMatches(err, ch.ErrChannelNotFound) {
+		return meta, true, err
+	}
+	if _, err := s.ensurer.EnsureChannelMeta(ctx, id); err != nil {
+		return ch.Meta{}, true, err
+	}
+	meta, err = s.readEvictedAppendMeta(ctx, id)
+	return meta, true, err
+}
+
+// readEvictedAppendMeta rebuilds a discarded floor from the authority. Modern
+// Slot adapters use an applied quorum read; embedders supply their authority
+// through ChannelMetaSource.
+func (s *Service) readEvictedAppendMeta(ctx context.Context, id ch.ChannelID) (ch.Meta, error) {
+	if s.metaSource == nil {
+		return ch.Meta{}, ch.ErrStaleMeta
+	}
+	resolve := s.metaSource.ResolveChannelMeta
+	if source, ok := s.metaSource.(FreshChannelMetaSource); ok {
+		resolve = source.ResolveChannelMetaFresh
+	}
+	meta, err := resolve(ctx, id)
+	if err != nil {
+		return ch.Meta{}, err
+	}
+	meta, _, err = normalizeAppendMeta(id, meta)
+	return meta, err
 }
 
 func unavailableAppendMetaError(meta ch.Meta) error {

@@ -67,7 +67,7 @@ func LocalConfig() Config {
 	}
 	cfg.Thresholds.MinimumDataFilesystemBytes = localFilesystemBytes
 	cfg.Thresholds.Resource.MinimumLoadFilesystemBytes = localFilesystemBytes
-	cfg.Thresholds.Timeline = TimelineThresholds{Warmup: 10 * time.Minute, Checkpoint: 20 * time.Minute, Final: 30 * time.Minute}
+	cfg.Thresholds.Timeline = TimelineThresholds{LatencyWarmup: 10 * time.Minute, Warmup: 10 * time.Minute, Checkpoint: 20 * time.Minute, Final: 30 * time.Minute}
 	return cfg
 }
 
@@ -131,7 +131,7 @@ func FormalConfig() Config {
 		Thresholds: ThresholdsConfig{
 			MinimumDataFilesystemBytes: formalFilesystemBytes, DiskSafeStopFreePercent: 5,
 			Correctness: CorrectnessThresholds{OverallFirstAttemptFailure: FailureRateLimit{MaxFailures: 1, PerAttempts: 10_000, Operator: ComparisonLessThan}, AnyMinuteFirstAttemptFailure: FailureRateLimit{MaxFailures: 1, PerAttempts: 1_000, Operator: ComparisonLessOrEqual}},
-			Latency:     LatencyThresholds{HotSendACK: LatencyLimit{P99: 400 * time.Millisecond, P999: time.Second}, Cold: LatencyLimit{P99: 2 * time.Second, P999: 5 * time.Second}, Sync: LatencyLimit{P99: time.Second, P999: 3 * time.Second}, SingleAnomaly: 10 * time.Second, SustainedBreachWindow: 5 * time.Minute},
+			Latency:     LatencyThresholds{HotSendACK: LatencyLimit{P99: 400 * time.Millisecond, P999: time.Second}, HotAttemptTimeout: 2 * time.Second, Cold: LatencyLimit{P99: 2 * time.Second, P999: 5 * time.Second}, Sync: LatencyLimit{P99: time.Second, P999: 3 * time.Second}, SingleAnomaly: 10 * time.Second, SustainedBreachWindow: 5 * time.Minute},
 			Resource: ResourceThresholds{
 				ForcedGCLiveHeapGrowthPercent: 5, ForcedGCLiveHeapWindow: 6 * time.Hour,
 				GoroutineGrowthPercent: 5, GoroutineGrowthWindow: 24 * time.Hour,
@@ -143,7 +143,7 @@ func FormalConfig() Config {
 			// continuous traffic. Sixty-four entries keeps that normal pipeline healthy
 			// while StateProbe/StateSnapshot or a sustained larger backlog still fails.
 			Cluster:  ClusterThresholds{HealthPollEvery: 5 * time.Second, UnhealthyFailAfter: 30 * time.Second, MaxHotReplicaLagEntries: 64, LeaderImbalancePercent: 20, LeaderImbalanceFor: 10 * time.Minute},
-			Timeline: TimelineThresholds{Warmup: 2 * time.Hour, Checkpoint: 24 * time.Hour, Final: formalCheckpointDuration},
+			Timeline: TimelineThresholds{LatencyWarmup: 10 * time.Minute, Warmup: 2 * time.Hour, Checkpoint: 24 * time.Hour, Final: formalCheckpointDuration},
 		},
 		Capacity: CapacityConfig{StartRatePerSecond: 2_000, RecoveryRatePerSecond: 2_000, StepPercent: 25, RefinePercent: 10, MaximumDuration: 8 * time.Hour, Step: CapacityStep{Stabilize: 10 * time.Minute, Measure: 20 * time.Minute}, RecoveryDuration: 30 * time.Minute},
 	}

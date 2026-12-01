@@ -39,9 +39,11 @@ type storedEvent struct {
 
 // Store keeps recent diagnostics events in a bounded ring with bounded indexes.
 type Store struct {
-	mu       sync.RWMutex
-	events   []storedEvent
-	byID     map[uint64]Event
+	mu     sync.RWMutex
+	events []storedEvent
+	// byID references ring slots; the ring is the sole owner of stored Events.
+	// Lookup validates the event ID before using a possibly recycled slot.
+	byID     map[uint64]int
 	nextSlot int
 	nextID   uint64
 	index    *indexes
@@ -69,7 +71,7 @@ func NewStore(opts StoreOptions) *Store {
 	}
 	return &Store{
 		events:   make([]storedEvent, opts.Capacity),
-		byID:     make(map[uint64]Event, opts.Capacity),
+		byID:     make(map[uint64]int, opts.Capacity),
 		index:    newIndexes(opts.MaxEventsPerKey, opts.MaxKeysPerIndex),
 		nodeID:   opts.NodeID,
 		now:      opts.Now,
@@ -82,15 +84,16 @@ func (s *Store) Record(event Event) {
 	if s == nil {
 		return
 	}
-	event = normalizeEvent(event, s.now(), s.maxError)
+	event = cloneEvent(normalizeEvent(event, s.now(), s.maxError))
 	s.mu.Lock()
 	if overwritten := s.events[s.nextSlot]; overwritten.id != 0 {
+		s.index.forgetRPC(overwritten.event.Stage, overwritten.id)
 		delete(s.byID, overwritten.id)
 	}
 	s.nextID++
 	id := s.nextID
 	s.events[s.nextSlot] = storedEvent{id: id, event: event}
-	s.byID[id] = event
+	s.byID[id] = s.nextSlot
 	s.nextSlot = (s.nextSlot + 1) % len(s.events)
 	s.index.add(id, event)
 	s.mu.Unlock()
@@ -174,15 +177,15 @@ func (s *Store) candidateEventsLocked(ids []uint64) []Event {
 	}
 	out := make([]Event, 0, len(ids))
 	for _, id := range ids {
-		if event, ok := s.byID[id]; ok {
-			out = append(out, event)
+		if slot, ok := s.byID[id]; ok && s.events[slot].id == id {
+			out = append(out, s.events[slot].event)
 		}
 	}
 	return out
 }
 
 func (s *Store) stageCandidateEventsLocked(stage Stage) []Event {
-	return s.candidateEventsLocked(s.index.stage.Get(string(stage)))
+	return s.candidateEventsLocked(s.index.stageIDs(stage))
 }
 
 func (s *Store) retainedCandidateEventsLocked() []Event {

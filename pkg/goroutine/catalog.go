@@ -24,6 +24,7 @@ const (
 	ModuleWebhook       Module = "webhook"
 	ModulePlugin        Module = "plugin"
 	ModuleBackup        Module = "backup"
+	ModuleCloudLease    Module = "cloudlease"
 	ModuleObservability Module = "observability"
 )
 
@@ -103,6 +104,8 @@ const (
 	TaskTransportRPCExecutorRelease      TaskID = "transport/rpc_executor_release"
 	TaskTransportClientObserver          TaskID = "transport/client_observer"
 	TaskTransportServerObserver          TaskID = "transport/server_observer"
+	TaskTransportServerShutdown          TaskID = "transport/server_shutdown"
+	TaskTransportClientShutdown          TaskID = "transport/client_shutdown"
 	TaskTransportAccept                  TaskID = "transport/accept"
 	TaskTransportConnectionCleanup       TaskID = "transport/connection_cleanup"
 	TaskClusterNodeControlWatch          TaskID = "cluster/node_control_watch"
@@ -114,6 +117,9 @@ const (
 	TaskClusterChannelRetention          TaskID = "cluster/channel_retention"
 	TaskClusterChannelMigration          TaskID = "cluster/channel_migration"
 	TaskClusterSlotLeaderRefresh         TaskID = "cluster/slot_leader_refresh"
+	TaskClusterRemoteSlotLeaderRefresh   TaskID = "cluster/remote_slot_leader_refresh"
+	TaskClusterRemoteSlotLeaderProbe     TaskID = "cluster/remote_slot_leader_probe"
+	TaskClusterChannelPromiseActivation  TaskID = "cluster/channel_promise_activation"
 	TaskClusterRaftTransport             TaskID = "cluster/raft_transport"
 	TaskClusterObserveLoop               TaskID = "cluster/observe_loop"
 	TaskClusterMembershipBatch           TaskID = "cluster/membership_batch"
@@ -142,6 +148,7 @@ const (
 	TaskDatabaseBackupStream             TaskID = "database/backup_stream"
 	TaskDatabaseCommitCoordinator        TaskID = "database/commit_coordinator"
 	TaskPresenceBatchResolve             TaskID = "presence/batch_resolve"
+	TaskPresenceRecoveryScheduler        TaskID = "presence/recovery_scheduler"
 	TaskMQTTWillScheduler                TaskID = "mqtt/will_scheduler"
 	TaskMQTTConsumerScheduler            TaskID = "mqtt/consumer_scheduler"
 	TaskMQTTConsumerWorker               TaskID = "mqtt/consumer_worker"
@@ -157,6 +164,7 @@ const (
 	TaskMessagePermissionBatch           TaskID = "message/permission_batch"
 	TaskMessageDirectoryBatch            TaskID = "message/directory_batch"
 	TaskMessageDirectoryProjector        TaskID = "message/directory_projector"
+	TaskMessageDirectoryScanner          TaskID = "message/directory_scanner"
 	TaskMessageDirectoryWorker           TaskID = "message/directory_worker"
 	TaskMessageUpdateWorker              TaskID = "message/update_worker"
 	TaskMessageUpdateDispatch            TaskID = "message/update_dispatch"
@@ -178,6 +186,7 @@ const (
 	TaskBackupScheduledCoordinator       TaskID = "backup/scheduled_coordinator"
 	TaskBackupCoordinatorFenceMonitor    TaskID = "backup/coordinator_fence_monitor"
 	TaskBackupScheduledSlotExport        TaskID = "backup/scheduled_slot_export"
+	TaskCloudLeaseQuoteOffer             TaskID = "cloudlease/quote_offer"
 	TaskObservabilityDashboard           TaskID = "observability/dashboard"
 	TaskObservabilityOpsMCPMetricsFanout TaskID = "observability/ops_mcp_metrics_fanout"
 )
@@ -218,6 +227,8 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskTransportRPCExecutorRelease, Module: ModuleTransport, Name: "rpc_executor_release", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskTransportClientObserver, Module: ModuleTransport, Name: "client_observer", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskTransportServerObserver, Module: ModuleTransport, Name: "server_observer", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
+	{ID: TaskTransportClientShutdown, Module: ModuleTransport, Name: "client_shutdown", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
+	{ID: TaskTransportServerShutdown, Module: ModuleTransport, Name: "server_shutdown", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskTransportAccept, Module: ModuleTransport, Name: "accept", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1, Required: true},
 	{ID: TaskTransportConnectionCleanup, Module: ModuleTransport, Name: "connection_cleanup", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskClusterNodeControlWatch, Module: ModuleCluster, Name: "node_control_watch", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1, Required: true},
@@ -229,6 +240,12 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskClusterChannelRetention, Module: ModuleCluster, Name: "channel_retention", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskClusterChannelMigration, Module: ModuleCluster, Name: "channel_migration", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskClusterSlotLeaderRefresh, Module: ModuleCluster, Name: "slot_leader_refresh", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
+	// The remote observation loop and its bounded per-round peer probes run
+	// beside the local loop; sharing one singleton ID reported critical.
+	{ID: TaskClusterRemoteSlotLeaderRefresh, Module: ModuleCluster, Name: "remote_slot_leader_refresh", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
+	{ID: TaskClusterRemoteSlotLeaderProbe, Module: ModuleCluster, Name: "remote_slot_leader_probe", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
+	// Paced one-way activation of Channel authority promises; exits once active.
+	{ID: TaskClusterChannelPromiseActivation, Module: ModuleCluster, Name: "channel_promise_activation", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskClusterRaftTransport, Module: ModuleCluster, Name: "raft_transport", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskClusterObserveLoop, Module: ModuleCluster, Name: "observe_loop", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskClusterMembershipBatch, Module: ModuleCluster, Name: "membership_batch", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
@@ -257,6 +274,7 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskDatabaseBackupStream, Module: ModuleDatabase, Name: "backup_stream", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRecover},
 	{ID: TaskDatabaseCommitCoordinator, Module: ModuleDatabase, Name: "commit_coordinator", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskPresenceBatchResolve, Module: ModulePresence, Name: "batch_resolve", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRecover},
+	{ID: TaskPresenceRecoveryScheduler, Module: ModulePresence, Name: "recovery_scheduler", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskMQTTWillScheduler, Module: ModuleMQTT, Name: "will_scheduler", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskMQTTConsumerScheduler, Module: ModuleMQTT, Name: "consumer_scheduler", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskMQTTConsumerWorker, Module: ModuleMQTT, Name: "consumer_worker", Kind: TaskKindPool, PanicPolicy: PanicPolicyRepanic},
@@ -272,6 +290,7 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskMessagePermissionBatch, Module: ModuleMessage, Name: "permission_batch", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskMessageDirectoryBatch, Module: ModuleMessage, Name: "directory_batch", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskMessageDirectoryProjector, Module: ModuleMessage, Name: "directory_projector", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
+	{ID: TaskMessageDirectoryScanner, Module: ModuleMessage, Name: "directory_scanner", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskMessageUpdateWorker, Module: ModuleMessage, Name: "update_worker", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskMessageUpdateDispatch, Module: ModuleMessage, Name: "update_dispatch", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskMessageDirectoryWorker, Module: ModuleMessage, Name: "directory_worker", Kind: TaskKindFixed, PanicPolicy: PanicPolicyRepanic, Expected: 8},
@@ -293,6 +312,7 @@ var defaultTaskCatalog = []TaskSpec{
 	{ID: TaskBackupScheduledCoordinator, Module: ModuleBackup, Name: "scheduled_coordinator", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskBackupCoordinatorFenceMonitor, Module: ModuleBackup, Name: "coordinator_fence_monitor", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskBackupScheduledSlotExport, Module: ModuleBackup, Name: "scheduled_slot_export", Kind: TaskKindDynamic, PanicPolicy: PanicPolicyRepanic},
+	{ID: TaskCloudLeaseQuoteOffer, Module: ModuleCloudLease, Name: "quote_offer", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRepanic},
 	{ID: TaskObservabilityDashboard, Module: ModuleObservability, Name: "dashboard", Kind: TaskKindSingleton, PanicPolicy: PanicPolicyRepanic, Expected: 1},
 	{ID: TaskObservabilityOpsMCPMetricsFanout, Module: ModuleObservability, Name: "ops_mcp_metrics_fanout", Kind: TaskKindBurst, PanicPolicy: PanicPolicyRecover},
 }

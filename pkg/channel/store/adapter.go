@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	"github.com/WuKongIM/WuKongIM/pkg/quorumlog"
@@ -278,7 +279,9 @@ func (c AppendClass) Valid() bool {
 
 // AppendLeaderRequest persists a leader-owned continuous record batch.
 type AppendLeaderRequest struct {
-	Records []ch.Record
+	// CommitObservation is local-only sampled ownership, never durable metadata.
+	CommitObservation rpctrace.CommitObservation `json:"-"`
+	Records           []ch.Record
 	// Class controls commit admission priority, never durability or validation.
 	Class AppendClass
 	// Committed is the monotonic committed frontier persisted atomically with
@@ -294,6 +297,11 @@ type AppendLeaderRequest struct {
 	ExpectedBaseOffset uint64
 	// Proposal is the immutable durable identity required by exact appends.
 	Proposal ProposalManifest
+	// WriterAuthority, when set on an exact append, is the authority of the
+	// leader issuing it. It is fenced against the replica's durable promise and
+	// raises the promise atomically with a new write. Nil fences the append by
+	// Proposal's own authority and never creates or raises a promise.
+	WriterAuthority *AuthorityFence
 }
 
 // AppendLeaderBatchItem is one channel-scoped leader append inside a store-level batch.

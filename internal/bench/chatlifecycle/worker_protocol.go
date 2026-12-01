@@ -3,7 +3,7 @@ package chatlifecycle
 import "time"
 
 const (
-	workerProtocolVersion  uint64 = 10
+	workerProtocolVersion  uint64 = 19
 	workerMaxRequestBytes  int64  = 1 << 20
 	workerMaxResponseBytes int64  = 4 << 20
 )
@@ -79,9 +79,12 @@ type WorkerStartRequest struct {
 	WorkerFence
 }
 
-// WorkerCheckpointRequest takes a consistent bounded snapshot without pausing generation.
+// WorkerCheckpointRequest takes a consistent bounded snapshot of one generation.
 type WorkerCheckpointRequest struct {
 	WorkerFence
+	// PauseSessionExpiry suspends new planned expirations through Stop while
+	// the scheduler and already-admitted replacement work keep running.
+	PauseSessionExpiry bool `json:"pause_session_expiry,omitempty"`
 }
 
 // WorkerRateRequest changes only the global SEND rate and its two-second burst bound.
@@ -310,9 +313,15 @@ type WorkerMetaCreateSnapshot struct {
 
 // WorkerMessageSnapshot exposes end-to-end aggregate correctness counters.
 type WorkerMessageSnapshot struct {
-	Sent                 uint64               `json:"sent"`
-	SendAttempts         uint64               `json:"send_attempts"`
-	FirstAttempts        uint64               `json:"first_attempts"`
+	Sent          uint64 `json:"sent"`
+	SendAttempts  uint64 `json:"send_attempts"`
+	FirstAttempts uint64 `json:"first_attempts"`
+	// FirstAttemptDeadlines counts original attempts registered with a known deadline.
+	FirstAttemptDeadlines uint64 `json:"first_attempt_deadlines"`
+	// FirstAttemptDeadlineResolved counts exact original ACK/error observations with a valid clock.
+	FirstAttemptDeadlineResolved uint64 `json:"first_attempt_deadline_resolved"`
+	// FirstAttemptTimeouts is the confirmed observed-late lower bound, excluding local admission errors.
+	FirstAttemptTimeouts uint64               `json:"first_attempt_timeouts"`
 	FirstAttemptFailures uint64               `json:"first_attempt_failures"`
 	SendAcknowledged     uint64               `json:"send_acknowledged"`
 	SendRejected         uint64               `json:"send_rejected"`
@@ -400,20 +409,23 @@ type WorkerHarnessSnapshot struct {
 
 // WorkerSnapshot is the complete bounded, identity-free worker evidence response.
 type WorkerSnapshot struct {
-	RunID                         string                    `json:"run_id,omitempty"`
-	AssignmentID                  string                    `json:"assignment_id,omitempty"`
-	Phase                         WorkerPhase               `json:"phase"`
-	Uptime                        time.Duration             `json:"uptime"`
-	SnapshotSequence              uint64                    `json:"snapshot_sequence"`
-	Generation                    uint64                    `json:"generation"`
-	WorkerID                      uint64                    `json:"worker_id"`
-	WorkerCount                   uint64                    `json:"worker_count"`
-	Sessions                      WorkerSessionSnapshot     `json:"sessions"`
-	Generated                     WorkerGeneratedSnapshot   `json:"generated"`
-	MetaCreate                    WorkerMetaCreateSnapshot  `json:"meta_create"`
-	Messages                      WorkerMessageSnapshot     `json:"messages"`
-	Sync                          WorkerSyncSnapshot        `json:"sync"`
-	HotSendackLatency             WorkerHistogramSnapshot   `json:"hot_sendack_latency"`
+	RunID             string                   `json:"run_id,omitempty"`
+	AssignmentID      string                   `json:"assignment_id,omitempty"`
+	Phase             WorkerPhase              `json:"phase"`
+	Uptime            time.Duration            `json:"uptime"`
+	SnapshotSequence  uint64                   `json:"snapshot_sequence"`
+	Generation        uint64                   `json:"generation"`
+	WorkerID          uint64                   `json:"worker_id"`
+	WorkerCount       uint64                   `json:"worker_count"`
+	Sessions          WorkerSessionSnapshot    `json:"sessions"`
+	Generated         WorkerGeneratedSnapshot  `json:"generated"`
+	MetaCreate        WorkerMetaCreateSnapshot `json:"meta_create"`
+	Messages          WorkerMessageSnapshot    `json:"messages"`
+	Sync              WorkerSyncSnapshot       `json:"sync"`
+	HotSendackLatency WorkerHistogramSnapshot  `json:"hot_sendack_latency"`
+	// HotSendackThresholds is exact native evidence for the configured limits.
+	// Zero is legacy absence, never proof for a non-histogram threshold.
+	HotSendackThresholds          LatencyThresholdCounters  `json:"hot_sendack_thresholds,omitempty"`
 	ColdFirstCreateSendackLatency WorkerHistogramSnapshot   `json:"cold_first_create_sendack_latency"`
 	LifecycleReheatSendackLatency WorkerHistogramSnapshot   `json:"lifecycle_reheat_sendack_latency"`
 	RecvackLatency                WorkerHistogramSnapshot   `json:"recvack_latency"`
@@ -423,4 +435,9 @@ type WorkerSnapshot struct {
 	Queues                        WorkerQueueSnapshot       `json:"queues"`
 	Harness                       WorkerHarnessSnapshot     `json:"harness"`
 	Evidence                      EvidenceSnapshot          `json:"evidence"`
+	// DriverDiagnostics is a detached optional final-generation diagnostic.
+	// It never participates in native evidence or verdict calculations.
+	DriverDiagnostics *DriverDiagnosticsSnapshot `json:"driver_diagnostics,omitempty"`
+	// AttemptLinkDiagnostics is a detached optional live/final first16 prefix.
+	AttemptLinkDiagnostics *AttemptLinkDiagnosticsSnapshot `json:"attempt_link_diagnostics,omitempty"`
 }

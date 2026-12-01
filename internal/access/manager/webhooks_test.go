@@ -80,10 +80,17 @@ func TestManagerWebhookOutboxReplayRequiresWritePermissionAndExplicitIDs(t *test
 
 func TestManagerWebhookOutboxReplayRejectsDuplicateIDs(t *testing.T) {
 	provider := &webhookOutboxProviderStub{}
-	srv := New(Options{WebhookOutbox: provider})
+	srv := New(Options{
+		Auth: testAuthConfig([]UserConfig{{
+			Username: "operator", Password: "secret",
+			Permissions: []PermissionConfig{{Resource: "cluster.webhook", Actions: []string{"w"}}},
+		}}),
+		WebhookOutbox: provider,
+	})
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/manager/webhooks/outbox/replay", bytes.NewBufferString(`{"ids":["wh_1","wh_1"]}`))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+mustIssueTestToken(t, srv, "operator"))
 	srv.Engine().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest || len(provider.replayIDs) != 0 {
 		t.Fatalf("status=%d ids=%#v body=%s", rec.Code, provider.replayIDs, rec.Body.String())
@@ -200,12 +207,12 @@ func TestManagerWebhookConfigUnavailableWithoutProvider(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := New(tt.opts)
+			srv := authenticatedManagerHandler(t, tt.opts)
 
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/manager/webhooks/config", nil)
 
-			srv.Engine().ServeHTTP(rec, req)
+			srv.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusServiceUnavailable, rec.Body.String())

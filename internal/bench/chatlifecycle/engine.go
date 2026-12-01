@@ -7,8 +7,9 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"runtime"
+	"runtime/trace"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,9 +29,13 @@ const (
 	// lifecycleApprovalReplayCapacity covers every member of the one fixed
 	// cohort completing inside the same retained retry window.
 	lifecycleApprovalReplayCapacity = lifecycleCohortSize
-	// completionFairnessQuantum bounds consecutive SEND work before the engine
-	// yields one scheduler turn to session drains and rechecks completions.
+	// completionFairnessQuantum bounds each completion batch and consecutive
+	// SEND work before yielding to session drains and rechecking completions.
 	completionFairnessQuantum = 32
+	// grantDispatchTolerance permits ten subsecond scheduler intervals of
+	// jitter. Older primary arrivals become explicit under-delivery instead of
+	// accumulating into a catch-up burst after a stalled load generator.
+	grantDispatchTolerance = 10 * workerTrafficAdvanceCadence
 )
 
 var (
@@ -42,7 +47,7 @@ var (
 	errGroupRouteUnavailable = errors.New("chat lifecycle engine: group route is temporarily unavailable")
 )
 
-// EngineConfig fixes every local retained-state and per-advance CPU bound.
+// EngineConfig fixes every local retained-state and per-advance work bound.
 type EngineConfig struct {
 	Clock     SessionClock
 	Sessions  *SessionPool
@@ -53,6 +58,22 @@ type EngineConfig struct {
 	Retry     RetryPolicy
 	Verifier  *Verifier
 	Evidence  *EvidenceRecorder
+	// EnableDriverDiagnostics retains fixed first-miss timing prefixes for local
+	// diagnosis. Additional enabled clock reads are a diagnostic confound.
+	EnableDriverDiagnostics bool
+	// DriverCPUClockProbe is an optional independent process-CPU observation.
+	// It requires the explicit driver diagnostic opt-in and is nil by default.
+	DriverCPUClockProbe func() DriverCPUClockSample
+	// DriverYieldClockProbe optionally supplies nonblocking monotonic nanoseconds
+	// for owner-only Gosched observation. It requires driver diagnostics; nil
+	// uses an enabled-only monotonic origin, outside the business SessionClock.
+	DriverYieldClockProbe func() (int64, bool)
+	// EnableDriverAdmissionDiagnostics selects the independent SDK child and
+	// requires the explicit driver parent; it never changes workload admission.
+	EnableDriverAdmissionDiagnostics bool
+	// DriverAdmissionClockProbe is a trusted nonblocking, concurrency-safe
+	// monotonic observation, independent of SessionClock and the yield probe.
+	DriverAdmissionClockProbe func() (int64, bool)
 	// WorkerID is this engine's zero-based worker partition.
 	WorkerID uint64
 	// WorkerCount must match the workload and identity partition count.
@@ -63,8 +84,12 @@ type EngineConfig struct {
 	RetryCapacity     int
 	InflightCapacity  int
 	MaxWorkPerAdvance int
-	// AttemptTimeout is the hot SENDACK retry deadline.
+	// AttemptTimeout is the wait budget for each hot SENDACK attempt and retry,
+	// independently of the percentile latency limits.
 	AttemptTimeout time.Duration
+	// FirstAttemptTimeout overrides only attempt zero across all traffic classes.
+	// Zero retains the existing hot/cold policy; retries never inherit it.
+	FirstAttemptTimeout time.Duration
 	// ColdAttemptTimeout is the retry deadline for the deterministic first
 	// person-channel create and an all-node-proven cold reheat.
 	ColdAttemptTimeout time.Duration
@@ -111,18 +136,21 @@ type EngineSnapshot struct {
 	FutureCurrent             int
 	ActivityCurrent           int
 	// DeferredGroupRoutes counts accepted primary grants waiting for a fixed-roster route.
-	DeferredGroupRoutes        int
-	ActivityUnderDelivered     uint64
-	ActivityFutureCanceled     uint64
-	ActivityPlannedCanceled    uint64
-	QueuePeak                  int
-	QueueCapacity              int
-	RetryQueueDepth            int
-	RetryQueuePeak             int
-	RetryQueueCapacity         int
-	InflightCurrent            int
-	InflightPeak               int
-	InflightCapacity           int
+	DeferredGroupRoutes     int
+	ActivityUnderDelivered  uint64
+	ActivityFutureCanceled  uint64
+	ActivityPlannedCanceled uint64
+	QueuePeak               int
+	QueueCapacity           int
+	RetryQueueDepth         int
+	RetryQueuePeak          int
+	RetryQueueCapacity      int
+	InflightCurrent         int
+	InflightPeak            int
+	InflightCapacity        int
+	// AdmissionPending owns queued or executing local SDK submissions until
+	// their result rejoins the owner; queued submissions are not verifier SENDs.
+	AdmissionPending           int
 	TransportQueueDepth        int
 	TransportQueueCapacity     int
 	TransportInflight          int
@@ -531,6 +559,9 @@ const (
 type engineWork struct {
 	due                 time.Time
 	eligibilityDeadline time.Time
+	// dispatchDeadline bounds lateness only for paced initial grant SENDs;
+	// retries, lifecycle timers, and the first bootstrap grant retain their policy.
+	dispatchDeadline time.Time
 	// senderLoginOrdinal binds mandatory activity to the exact session
 	// generation that planned it. A later login of the same UID must not inherit
 	// old activity or turn its cancellation into offered-load under-delivery.
@@ -714,6 +745,8 @@ func (i *engineInflight) hasClientSeq(clientSeq uint64) bool {
 type engineActiveChannel struct {
 	edge      RelationshipEdge
 	direction PersonDirection
+	// warmed travels with a pending Channel when it enters the active set.
+	warmed bool
 }
 
 type enginePendingChannel struct {
@@ -730,6 +763,8 @@ type engineCompletion struct {
 	verificationErr error
 	clientSeq       uint64
 	clientMsgNo     string
+	// observedAt captures async transport failure before owner-queue delay.
+	observedAt time.Time
 }
 
 type engineLoginResult struct {
@@ -767,6 +802,15 @@ type Engine struct {
 	workerID     uint64
 	workers      uint64
 	onlineTarget int
+	// driverDiagnostics is nil by default; driverTurn is active-owner-only.
+	driverDiagnostics *engineDriverRecorder
+	// driverSDKAdmission has independent bounded retention and probe ownership.
+	// Its generation is replaced only after the previous dispatcher/owner join.
+	driverSDKAdmission *engineSDKAdmissionRecorder
+	driverTurn         *driverTurn
+	// driverCPURecorder is a separate opt-in numeric observation. Its mutable
+	// records stay on the owner until Stop joins; they never enter native wire.
+	driverCPURecorder *engineDriverCPURecorder
 
 	commandCapacity  int
 	workCapacity     int
@@ -774,6 +818,8 @@ type Engine struct {
 	inflightCapacity int
 	maxWork          int
 	attemptTimeout   time.Duration
+	// firstAttemptTimeout overrides only attempt zero; zero keeps hot/cold policy.
+	firstAttemptTimeout time.Duration
 	// coldAttemptTimeout prevents valid cold activation from entering the hot
 	// retry path before the configured cold p99.9 observation bound.
 	coldAttemptTimeout        time.Duration
@@ -785,8 +831,8 @@ type Engine struct {
 	bootstrapActivityOrigin  time.Time
 
 	lifecycleMu sync.Mutex
-	// stepMu serializes every session-expiry and owner-advance transaction so
-	// concurrent fake-clock inputs cannot overtake or rewind one another.
+	// stepMu covers the caller's complete time transaction and any accepted
+	// owner continuation, even when a canceled caller returns before its job.
 	stepMu           sync.Mutex
 	running          bool
 	accepting        bool
@@ -800,8 +846,15 @@ type Engine struct {
 	generationCtx    context.Context
 	generationCancel context.CancelFunc
 	cached           EngineSnapshot
-	sessionOps       sync.WaitGroup
-	stepOps          sync.WaitGroup
+	// snapshotGate bounds external queue observations to one captured client set.
+	// It is acquired outside the owner and before allocating that set.
+	snapshotGate chan struct{}
+	// sessionOps also joins generation-bound snapshot probes before client close.
+	sessionOps sync.WaitGroup
+	stepOps    sync.WaitGroup
+	// logicalJobs joins accepted advances after their callers may have exited.
+	// Add shares the accepting fence; Stop waits before closing the dispatcher.
+	logicalJobs sync.WaitGroup
 	// tickOps leases public Tick calls to their admission generation, including
 	// time spent waiting for the shared time-transaction boundary.
 	tickOps          sync.WaitGroup
@@ -809,11 +862,20 @@ type Engine struct {
 	scheduler        sessionScheduler
 	schedulerMetrics sessionSchedulerMetrics
 
-	activeLoops       atomic.Int64
-	activeSteps       atomic.Int64
-	commandSaturation atomic.Uint64
+	activeLoops atomic.Int64
+	// Dispatcher tickets retain work credit until the SDK result rejoins.
+	// These counters and the first failure are mutated only by the owner.
+	dispatcher             *engineDispatcher
+	admissionQueued        int
+	admissionInitialQueued int
+	admissionOutstanding   int
+	admissionError         error
+	activeSteps            atomic.Int64
+	commandSaturation      atomic.Uint64
 
 	// The fields below are owned exclusively by the active command loop.
+	// advanceJob is the one generation-owned continuation, never a public queue.
+	advanceJob    *engineAdvanceJob
 	work          engineWorkHeap
 	activity      engineWorkHeap
 	retries       *RetryScheduler
@@ -848,11 +910,8 @@ type Engine struct {
 	lifecycleApprovalRejections    LifecycleApprovalRejectionSnapshot
 	activeChannels                 []engineActiveChannel
 	activePosition                 map[string]int
-	// warmedActive records active person channels whose first classified cold
-	// SEND has a successful SENDACK. warmingChannels prevents a second logical
-	// SEND from being counted as the channel's metadata create while the first
-	// candidate is queued, inflight, or retrying.
-	warmedActive    map[string]struct{}
+	// warmingChannels prevents a second logical SEND from being counted as the
+	// Channel's metadata create while the first candidate is still in flight.
 	warmingChannels map[string]struct{}
 	pendingChannels []enginePendingChannel
 	pendingPosition map[string]int
@@ -862,9 +921,12 @@ type Engine struct {
 	// between grants and never retains history.
 	grantSenders       map[string]struct{}
 	grantRoutingActive bool
+	// firstGrantPersonSenders preserves scarce active-person endpoints while the
+	// pre-clock grant chooses flexible group members. It is released at grant end.
+	firstGrantPersonSenders map[string]struct{}
 	// externalGrantsApplied keeps only the generation-local control sequence.
-	// The first pre-clock grant drains synchronously; later grants only admit
-	// bounded work so data-plane pressure cannot consume the one-second RPC.
+	// The first pre-clock grant queues immediately; later grants retain their
+	// seeded due times. Neither waits for local SDK calls in the grant RPC.
 	externalGrantsApplied   uint64
 	retryAttempts           uint64
 	finalFailures           uint64
@@ -886,11 +948,14 @@ type Engine struct {
 
 // NewEngine wires the existing deterministic models and bounded verifier.
 func NewEngine(config EngineConfig) (*Engine, error) {
-	if config.Clock == nil || config.Sessions == nil || config.Schedule.identity == nil ||
+	if ((config.DriverCPUClockProbe != nil || config.DriverYieldClockProbe != nil) && !config.EnableDriverDiagnostics) ||
+		(config.EnableDriverAdmissionDiagnostics && !config.EnableDriverDiagnostics) ||
+		(config.DriverAdmissionClockProbe != nil && !config.EnableDriverAdmissionDiagnostics) ||
+		config.Clock == nil || config.Sessions == nil || config.Schedule.identity == nil ||
 		config.Graph.identity == nil || config.Traffic.identity == nil || config.Generator == nil ||
 		config.Retry.identity == nil || config.Verifier == nil || config.Evidence == nil ||
 		config.CommandCapacity <= 0 || config.WorkCapacity <= 0 || config.RetryCapacity <= 0 ||
-		config.InflightCapacity <= 0 || config.MaxWorkPerAdvance <= 0 || config.AttemptTimeout <= 0 ||
+		config.InflightCapacity <= 0 || config.MaxWorkPerAdvance <= 0 || config.AttemptTimeout <= 0 || config.FirstAttemptTimeout < 0 ||
 		config.ColdAttemptTimeout < config.AttemptTimeout || config.ActivityEligibilityWindow <= 0 ||
 		config.CommandCapacity > maxVerifierCapacity || config.WorkCapacity > maxVerifierCapacity ||
 		config.RetryCapacity > maxVerifierCapacity || config.InflightCapacity > maxVerifierCapacity ||
@@ -922,16 +987,34 @@ func NewEngine(config EngineConfig) (*Engine, error) {
 		commandCapacity: config.CommandCapacity, workCapacity: config.WorkCapacity,
 		retryCapacity: config.RetryCapacity, inflightCapacity: config.InflightCapacity,
 		maxWork: config.MaxWorkPerAdvance, attemptTimeout: config.AttemptTimeout,
+		firstAttemptTimeout:       config.FirstAttemptTimeout,
 		coldAttemptTimeout:        config.ColdAttemptTimeout,
 		activityEligibilityWindow: config.ActivityEligibilityWindow,
 		lifecycleCandidateSlots:   lifecycleCandidateSlots,
+		snapshotGate:              make(chan struct{}, 1),
 		scheduler: sessionScheduler{
 			workload: config.Generator.workload, workerID: config.WorkerID,
 			workerCount: config.WorkerCount, onlineTarget: onlineTarget, bootstrapping: true,
 		},
 	}
+	if config.EnableDriverDiagnostics {
+		engine.driverDiagnostics = newEngineDriverRecorder(config.DriverYieldClockProbe)
+	}
+	if config.EnableDriverAdmissionDiagnostics {
+		// The generation start initializes its default origin, without a probe
+		// or clock read merely for constructing the configured Engine.
+		engine.driverSDKAdmission = &engineSDKAdmissionRecorder{configuredProbe: config.DriverAdmissionClockProbe}
+	}
+	if config.DriverCPUClockProbe != nil {
+		engine.driverCPURecorder = &engineDriverCPURecorder{probe: config.DriverCPUClockProbe}
+	}
 	if err := config.Sessions.setEngineObservers(engine.sessionSendack, engine.sessionAsyncSendError); err != nil {
 		return nil, err
+	}
+	if engine.verifier.attemptLinkEnabled() {
+		config.Sessions.mu.Lock()
+		config.Sessions.onAsyncSendErrorEvidence = engine.sessionAsyncSendErrorWithEvidence
+		config.Sessions.mu.Unlock()
 	}
 	engine.cached = engine.emptySnapshot(false)
 	return engine, nil
@@ -991,6 +1074,16 @@ func (e *Engine) startGenerationLocked(ctx context.Context, nextGeneration uint6
 	if nextGeneration == 0 || nextGeneration > maxLogicalGeneration {
 		return errEngineConfig
 	}
+	if e.driverDiagnostics != nil {
+		e.driverDiagnostics = newEngineDriverRecorder(e.driverDiagnostics.yieldProbe)
+	}
+	if e.driverSDKAdmission != nil {
+		e.driverSDKAdmission = newEngineSDKAdmissionRecorder(e.driverSDKAdmission.configuredProbe)
+	}
+	if e.driverCPURecorder != nil {
+		e.driverCPURecorder = &engineDriverCPURecorder{probe: e.driverCPURecorder.probe}
+	}
+	e.driverTurn = nil
 	e.evidence.reset()
 	e.verifier.resetRuntime()
 	if err := e.sessions.resetRuntime(); err != nil {
@@ -1015,7 +1108,6 @@ func (e *Engine) startGenerationLocked(ctx context.Context, nextGeneration uint6
 	e.lifecycleApprovalReplayPruneScanned = 0
 	e.activeChannels = nil
 	e.activePosition = make(map[string]int)
-	e.warmedActive = make(map[string]struct{})
 	e.warmingChannels = make(map[string]struct{})
 	e.pendingChannels = nil
 	e.pendingPosition = make(map[string]int)
@@ -1025,6 +1117,11 @@ func (e *Engine) startGenerationLocked(ctx context.Context, nextGeneration uint6
 	e.externalGrantsApplied = 0
 	e.workPeak = 0
 	e.queuedSends = 0
+	e.admissionQueued = 0
+	e.admissionInitialQueued = 0
+	e.admissionOutstanding = 0
+	e.admissionError = nil
+	e.advanceJob = nil
 	e.inflightPeak = 0
 	e.nextOrder = 0
 	e.nextClientSeq = 0
@@ -1069,15 +1166,20 @@ func (e *Engine) startGenerationLocked(ctx context.Context, nextGeneration uint6
 	e.accepting = true
 	e.stopping = false
 	e.cached = e.emptySnapshot(true)
-	// One owner loop plus one bounded session-expiry cleanup loop are active for
-	// the generation; neither scales with users or Channels.
-	e.activeLoops.Add(2)
+	// Admission workers are fixed and joined; no loop scales with online users.
+	workers := min(engineAdmissionWorkers, e.workCapacity, e.inflightCapacity)
+	commands, generationCtx := e.commands, e.generationCtx
+	e.dispatcher = newEngineDispatcher(e.workCapacity, workers,
+		func(a *engineAdmission) { e.runAdmission(a, commands, generationCtx) },
+		func() { e.activeLoops.Add(-1) })
+	e.activeLoops.Add(int64(2 + workers))
 	go e.loop(e.commands, e.stop, e.done)
+	e.dispatcher.start()
 	return nil
 }
 
-// Stop fences admission, joins generation-bound Step, session, login, and
-// public Tick operations, then joins every session drain and the owner loop.
+// Stop fences admission, joins generation-bound operations and SDK executors,
+// then joins every session drain and the owner loop before allowing restart.
 func (e *Engine) Stop() error {
 	if e == nil {
 		return nil
@@ -1107,6 +1209,10 @@ func (e *Engine) Stop() error {
 	// Tick waits last because Tick, Step, and Advance share stepMu. Generation
 	// cancellation lets a waiting Tick leave after the earlier holder finishes.
 	e.tickOps.Wait()
+	// A canceled Step caller may have left stepOps while its accepted advance
+	// still creates tickets. Keep dispatcher admission open until that job joins.
+	e.logicalJobs.Wait()
+	e.dispatcher.closeAndWait()
 	e.sessions.stopExpiryCleanup()
 	e.activeLoops.Add(-1)
 	// Context-aware calls may return before their already-admitted owner
@@ -1118,7 +1224,9 @@ func (e *Engine) Stop() error {
 	closeErr := e.sessions.CloseAll()
 	barrier := make(chan struct{}, 1)
 	e.commands <- engineCommand{run: func() {
-		e.drainCompletions()
+		// All producers have joined, so one complete queue-capacity batch is
+		// the exact terminal drain rather than an unbounded runtime loop.
+		e.drainCompletionBatch(cap(e.completions))
 		barrier <- struct{}{}
 	}}
 	<-barrier
@@ -1234,8 +1342,8 @@ func (e *Engine) ApplyGrant(ctx context.Context, now time.Time, released uint64)
 	defer e.tickOps.Done()
 	admissionCtx, cancel := mergeGenerationContext(generationCtx, ctx)
 	defer cancel()
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	lease := e.lockTimeTransaction(generationCtx)
+	defer lease.release()
 	if err := e.awaitOwnerTimeAdmission(admissionCtx, now); err != nil {
 		return EngineGrantResult{}, err
 	}
@@ -1250,7 +1358,7 @@ func (e *Engine) ApplyGrant(ctx context.Context, now time.Time, released uint64)
 	snapshot, first, err := e.applyGrant(generationCtx, now, released)
 	result.Snapshot = snapshot
 	if err == nil && first {
-		_, err = e.advanceWithContext(generationCtx, now)
+		_, err = e.advanceWithContext(generationCtx, now, lease)
 	}
 	if generationCtx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return result, errEngineNotRunning
@@ -1295,6 +1403,20 @@ func (e *Engine) applyGrant(ctx context.Context, now time.Time, released uint64)
 			}{err: refreshErr}
 			return
 		}
+		if e.externalGrantsApplied == 0 {
+			e.firstGrantPersonSenders = make(map[string]struct{}, len(e.activeChannels)*2)
+			for _, active := range e.activeChannels {
+				e.firstGrantPersonSenders[active.edge.OwnerUID] = struct{}{}
+				if active.direction == DirectionAlternating {
+					e.firstGrantPersonSenders[active.edge.PeerUID] = struct{}{}
+				}
+			}
+			// A pool at least as large as the entire grant cannot be exhausted by
+			// its group share, so retain ordinary group selection in that case.
+			if uint64(len(e.firstGrantPersonSenders)) >= released {
+				e.firstGrantPersonSenders = nil
+			}
+		}
 		snapshot, grantErr := e.admitGrantedTraffic(now, released)
 		first := e.externalGrantsApplied == 0
 		if e.externalGrantsApplied == math.MaxUint64 {
@@ -1320,8 +1442,22 @@ func (e *Engine) admitGrantedTraffic(now time.Time, released uint64) (TrafficTic
 	admit := func(intent TrafficIntent) bool {
 		return e.sessions.acquireSendAndCorrelationLease(intent, now)
 	}
+	ordinal := uint64(0)
 	snapshot, grantErr := e.generator.ApplyGrant(released, func(intent TrafficIntent) error {
-		return e.admitGrantedIntent(intent, now, admit)
+		due, deadline := now, time.Time{}
+		if e.externalGrantsApplied > 0 {
+			// The coordinator still owns each exact one-second budget. Independent
+			// seeded arrivals avoid synchronizing every worker at its grant boundary
+			// without replacing the reviewed short bursts with perfectly even timers.
+			offset, err := e.schedule.identity.decisionBelow("primary-grant-arrival/v1", uint64(coordinatorGrantCadence), e.workerID, e.externalGrantsApplied, ordinal)
+			if err != nil {
+				return err
+			}
+			due = now.Add(time.Duration(offset))
+			deadline = due.Add(grantDispatchTolerance)
+		}
+		ordinal++
+		return e.admitGrantedIntentBefore(intent, now, due, deadline, admit)
 	})
 	if grantErr == nil {
 		grantErr = e.admitDueCanary(now, admit)
@@ -1330,21 +1466,25 @@ func (e *Engine) admitGrantedTraffic(now time.Time, released uint64) (TrafficTic
 }
 
 func (e *Engine) admitGrantedIntent(intent TrafficIntent, now time.Time, admit grantRouteAdmission) error {
+	return e.admitGrantedIntentBefore(intent, now, now, time.Time{}, admit)
+}
+
+func (e *Engine) admitGrantedIntentBefore(intent TrafficIntent, now, due, deadline time.Time, admit grantRouteAdmission) error {
 	if intent.Kind == TrafficPerson {
 		routed, err := e.routePersonGrantWithAdmission(intent, now, admit)
 		if err != nil {
 			return err
 		}
-		return e.addLeasedSendWorkAt(routed, 0, now)
+		return e.addLeasedSendWorkBefore(routed, 0, due, deadline)
 	}
 	routed, available, err := e.tryRouteGroupGrantWithAdmission(intent, now, admit)
 	if err != nil {
 		return err
 	}
 	if !available {
-		return e.addDeferredGroupRoute(intent, now)
+		return e.addDeferredGroupRouteBefore(intent, now, deadline)
 	}
-	return e.addLeasedSendWorkAt(routed, 0, now)
+	return e.addLeasedSendWorkBefore(routed, 0, due, deadline)
 }
 
 func (e *Engine) tick(ctx context.Context, now time.Time, demand []uint64) (TrafficTickSnapshot, error) {
@@ -1834,16 +1974,19 @@ func (e *Engine) scheduleReturningCandidate(candidate ReturningCandidate, loginO
 	return <-response
 }
 
-// Advance processes due heaps with a fixed CPU work budget.
+// Advance processes due heaps with a fixed work budget. SEND work transfers to
+// the bounded dispatcher; return does not prove SDK completion or SENDACK.
 func (e *Engine) Advance(now time.Time) (int, error) {
 	generationCtx, ok := e.beginSessionOp()
 	if !ok {
 		return 0, errEngineNotRunning
 	}
 	defer e.sessionOps.Done()
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
-	return e.advanceWithSessionExpiry(generationCtx, generationCtx, now)
+	turn := e.beginDriverTurn(now, "advance")
+	lease := e.lockTimeTransaction(generationCtx)
+	defer lease.release()
+	e.driverLockAcquired(turn)
+	return e.advanceWithSessionExpiry(generationCtx, generationCtx, now, turn, lease)
 }
 
 // AdvanceContext is the cancelable form used by bounded worker drain.
@@ -1855,17 +1998,19 @@ func (e *Engine) AdvanceContext(ctx context.Context, now time.Time) (int, error)
 	defer e.sessionOps.Done()
 	advanceCtx, cancel := mergeGenerationContext(generationCtx, ctx)
 	defer cancel()
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
-	return e.advanceWithSessionExpiry(advanceCtx, generationCtx, now)
+	turn := e.beginDriverTurn(now, "advance")
+	lease := e.lockTimeTransaction(generationCtx)
+	defer lease.release()
+	e.driverLockAcquired(turn)
+	return e.advanceWithSessionExpiry(advanceCtx, generationCtx, now, turn, lease)
 }
 
-func (e *Engine) advanceWithContext(ctx context.Context, now time.Time) (int, error) {
-	return e.enqueueAdvance(ctx, now)
+func (e *Engine) advanceWithContext(ctx context.Context, now time.Time, lease *engineTimeLease) (int, error) {
+	return e.enqueueAdvance(ctx, now, lease)
 }
 
-func (e *Engine) advanceWithSessionExpiry(admissionCtx, generationCtx context.Context, now time.Time) (int, error) {
-	if err := e.awaitOwnerTimeAdmission(admissionCtx, now); err != nil {
+func (e *Engine) advanceWithSessionExpiry(admissionCtx, generationCtx context.Context, now time.Time, turn *driverTurn, lease *engineTimeLease) (int, error) {
+	if err := e.awaitOwnerTimeAdmissionWithDriver(admissionCtx, now, turn); err != nil {
 		return 0, err
 	}
 	if err := admissionCtx.Err(); err != nil {
@@ -1876,10 +2021,28 @@ func (e *Engine) advanceWithSessionExpiry(admissionCtx, generationCtx context.Co
 	// Step, Advance, and coordinator grants never wait on socket teardown.
 	// Caller cancellation linearizes at the check above; once committed, only
 	// generation shutdown may interrupt the remaining owner work.
-	if _, err := e.expireSessions(now); err != nil {
-		return 0, err
+	expiryStarted := e.driverNow(turn)
+	// Runtime regions retain wall time, including synchronization or scheduling
+	// waits; they do not attribute the interval to scan CPU.
+	var expiryRegion *trace.Region
+	if trace.IsEnabled() {
+		expiryRegion = trace.StartRegion(generationCtx, "wkbench.session_expiry.advance")
+		if turn != nil {
+			trace.Log(generationCtx, "wkbench.driver_turn", strconv.FormatUint(turn.record.Turn, 10))
+		}
 	}
-	processed, err := e.advanceWithContext(generationCtx, now)
+	expired, expiryErr := e.expireSessions(now)
+	if expiryRegion != nil {
+		expiryRegion.End()
+	}
+	if turn != nil {
+		turn.record.SessionExpiry += e.driverElapsed(turn, expiryStarted)
+		turn.record.SessionsExpired += uint64(expired)
+	}
+	if expiryErr != nil {
+		return 0, expiryErr
+	}
+	processed, err := e.enqueueAdvanceWithDriver(generationCtx, now, turn, lease)
 	if generationCtx.Err() != nil &&
 		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return processed, errEngineNotRunning
@@ -1894,14 +2057,22 @@ func (e *Engine) expireSessions(now time.Time) (int, error) {
 // awaitOwnerTimeAdmission preserves the cancellation and monotonic-time fence
 // before session expiry or scheduler work performs visible mutation.
 func (e *Engine) awaitOwnerTimeAdmission(ctx context.Context, now time.Time) error {
+	return e.awaitOwnerTimeAdmissionWithDriver(ctx, now, nil)
+}
+
+func (e *Engine) awaitOwnerTimeAdmissionWithDriver(ctx context.Context, now time.Time, turn *driverTurn) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	queuedAt := e.driverNow(turn)
 	response := make(chan error, 1)
 	if err := e.enqueue(engineCommand{run: func() {
 		if err := ctx.Err(); err != nil {
 			response <- err
 			return
+		}
+		if turn != nil {
+			turn.record.AdmissionWait += e.driverElapsed(turn, queuedAt)
 		}
 		response <- e.validateOwnerTime(now)
 	}}); err != nil {
@@ -1924,18 +2095,26 @@ func (e *Engine) validateOwnerTime(now time.Time) error {
 	return nil
 }
 
-func (e *Engine) enqueueAdvance(ctx context.Context, now time.Time) (int, error) {
+func (e *Engine) enqueueAdvance(ctx context.Context, now time.Time, lease *engineTimeLease) (int, error) {
+	return e.enqueueAdvanceWithDriver(ctx, now, nil, lease)
+}
+
+func (e *Engine) enqueueAdvanceWithDriver(ctx context.Context, now time.Time, turn *driverTurn, lease *engineTimeLease) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	queuedAt := e.driverNow(turn)
 	response := make(chan advanceResult, 1)
+	job := &engineAdvanceJob{ctx: ctx, now: now, queuedAt: queuedAt, turn: turn, lease: lease, response: response}
+	if err := e.registerLogicalJob(lease); err != nil {
+		return 0, err
+	}
 	if err := e.enqueue(engineCommand{run: func() {
-		if err := ctx.Err(); err != nil {
-			response <- advanceResult{err: err}
-			return
-		}
-		response <- e.advance(ctx, now)
+		e.startAdvanceJob(job)
 	}}); err != nil {
+		// No command was published, so no owner finalizer can release this half.
+		lease.release()
+		e.logicalJobs.Done()
 		return 0, err
 	}
 	select {
@@ -1963,15 +2142,18 @@ func (e *Engine) Step(ctx context.Context, now time.Time, demand []uint64) (Engi
 	}()
 	stepCtx, cancel := mergeGenerationContext(generationCtx, ctx)
 	defer cancel()
-	e.stepMu.Lock()
-	defer e.stepMu.Unlock()
+	turn := e.beginDriverTurn(now, "step")
+	lease := e.lockTimeTransaction(generationCtx)
+	defer lease.release()
+	e.driverLockAcquired(turn)
 	if err := stepCtx.Err(); err != nil {
 		return EngineStepSnapshot{}, err
 	}
-	if err := e.awaitOwnerTimeAdmission(stepCtx, now); err != nil {
+	if err := e.awaitOwnerTimeAdmissionWithDriver(stepCtx, now, turn); err != nil {
 		return EngineStepSnapshot{}, err
 	}
 
+	prepareStarted := e.driverNow(turn)
 	result := EngineStepSnapshot{}
 	resultErr := e.drainLoginResults(now, &result)
 	// A non-coordinator generation starts local traffic only after its own
@@ -1980,7 +2162,26 @@ func (e *Engine) Step(ctx context.Context, now time.Time, demand []uint64) (Engi
 	if demand != nil {
 		e.finishBootstrapIfOnline(now)
 	}
+	if turn != nil {
+		turn.record.StepPreparation += e.driverElapsed(turn, prepareStarted)
+	}
+	expiryStarted := e.driverNow(turn)
+	var expiryRegion *trace.Region
+	if trace.IsEnabled() {
+		expiryRegion = trace.StartRegion(stepCtx, "wkbench.session_expiry.step")
+		if turn != nil {
+			trace.Log(stepCtx, "wkbench.driver_turn", strconv.FormatUint(turn.record.Turn, 10))
+		}
+	}
 	expired, expireErr := e.expireSessions(now)
+	if expiryRegion != nil {
+		expiryRegion.End()
+	}
+	if turn != nil {
+		turn.record.SessionExpiry += e.driverElapsed(turn, expiryStarted)
+		turn.record.SessionsExpired += uint64(expired)
+	}
+	prepareStarted = e.driverNow(turn)
 	e.schedulerMetrics.expired.Add(uint64(expired))
 	result.Expired = expired
 	if expireErr != nil {
@@ -2083,7 +2284,10 @@ func (e *Engine) Step(ctx context.Context, now time.Time, demand []uint64) (Engi
 			resultErr = errors.Join(resultErr, tickErr)
 		}
 	}
-	advanced, advanceErr := e.advanceWithContext(stepCtx, now)
+	if turn != nil {
+		turn.record.StepPreparation += e.driverElapsed(turn, prepareStarted)
+	}
+	advanced, advanceErr := e.enqueueAdvanceWithDriver(stepCtx, now, turn, lease)
 	result.Advanced = advanced
 	resultErr = errors.Join(resultErr, advanceErr)
 	resultErr = errors.Join(resultErr, e.drainLoginResults(now, &result))
@@ -2231,45 +2435,8 @@ func (e *Engine) Snapshot() (EngineSnapshot, error) {
 
 // SnapshotContext is the cancelable worker-control projection.
 func (e *Engine) SnapshotContext(ctx context.Context) (EngineSnapshot, error) {
-	if e == nil {
-		return EngineSnapshot{}, errEngineConfig
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return EngineSnapshot{}, err
-	}
-	e.lifecycleMu.Lock()
-	running := e.running
-	cached := e.cached
-	generationCtx := e.generationCtx
-	e.lifecycleMu.Unlock()
-	if !running {
-		return cached, nil
-	}
-	snapshotCtx, cancel := mergeGenerationContext(generationCtx, ctx)
-	defer cancel()
-	type snapshotResult struct {
-		snapshot EngineSnapshot
-		err      error
-	}
-	response := make(chan snapshotResult, 1)
-	if err := e.enqueueBlockingContext(ctx, engineCommand{run: func() {
-		e.drainCompletions()
-		snapshot, snapshotErr := e.buildSnapshotContext(snapshotCtx, true)
-		response <- snapshotResult{snapshot: snapshot, err: snapshotErr}
-	}}); err != nil {
-		return EngineSnapshot{}, err
-	}
-	select {
-	case result := <-response:
-		return result.snapshot, result.err
-	case <-ctx.Done():
-		return EngineSnapshot{}, ctx.Err()
-	case <-generationCtx.Done():
-		return EngineSnapshot{}, errEngineNotRunning
-	}
+	snapshot, err := e.WorkerRuntimeSnapshotContext(ctx)
+	return snapshot.Engine, err
 }
 
 // ScheduleRate serializes a control-plane rate update with the generator's
@@ -2345,8 +2512,8 @@ func (e *Engine) FencePlannedShutdown(ctx context.Context) error {
 	if err := e.enqueueBlockingContext(ctx, engineCommand{run: func() {
 		e.drainCompletions()
 		drain := e.verifier.DrainSnapshot()
-		if drain.PendingUnfinished != 0 || drain.CorrelationOutstanding != 0 || len(e.inflight) != 0 ||
-			e.retries.Snapshot().Depth != 0 || e.deferredGroupRoutes != 0 {
+		if drain.PendingUnfinished != 0 || drain.CorrelationOutstanding != 0 || len(e.inflight) != 0 || e.queuedSends != 0 ||
+			e.retries.Snapshot().Depth != 0 || e.deferredGroupRoutes != 0 || e.admissionOutstanding != 0 {
 			response <- errEngineNotDrained
 			return
 		}
@@ -2375,8 +2542,10 @@ func (e *Engine) FencePlannedShutdown(ctx context.Context) error {
 // EngineWorkerRuntimeSnapshot is one command-serialized engine and generator
 // projection used by consistent worker checkpoints.
 type EngineWorkerRuntimeSnapshot struct {
-	Engine    EngineSnapshot
-	Generated TrafficGeneratorSnapshot
+	Engine                 EngineSnapshot
+	Generated              TrafficGeneratorSnapshot
+	DriverDiagnostics      *DriverDiagnosticsSnapshot      `json:"driver_diagnostics,omitempty"`
+	AttemptLinkDiagnostics *AttemptLinkDiagnosticsSnapshot `json:"attempt_link_diagnostics,omitempty"`
 }
 
 // WorkerRuntimeSnapshot serializes engine and generator evidence in one owner
@@ -2397,38 +2566,92 @@ func (e *Engine) WorkerRuntimeSnapshotContext(ctx context.Context) (EngineWorker
 		return EngineWorkerRuntimeSnapshot{}, err
 	}
 	e.lifecycleMu.Lock()
-	running := e.running
-	cached := e.cached
-	generationCtx := e.generationCtx
-	e.lifecycleMu.Unlock()
-	if !running {
-		return EngineWorkerRuntimeSnapshot{Engine: cached, Generated: e.generator.Snapshot()}, nil
+	if !e.running {
+		// StartGeneration resets the generator under this same lifecycle fence.
+		snapshot := EngineWorkerRuntimeSnapshot{Engine: e.cached, Generated: e.generator.Snapshot(), DriverDiagnostics: e.finalDriverDiagnostics(), AttemptLinkDiagnostics: e.verifier.AttemptLinkDiagnostics(e.generation)}
+		e.lifecycleMu.Unlock()
+		return snapshot, nil
 	}
+	if !e.accepting {
+		e.lifecycleMu.Unlock()
+		return EngineWorkerRuntimeSnapshot{}, errEngineNotRunning
+	}
+	generation, generationCtx := e.generation, e.generationCtx
+	// Stop fences admission under lifecycleMu before waiting on sessionOps.
+	e.sessionOps.Add(1)
+	e.lifecycleMu.Unlock()
+	defer e.sessionOps.Done()
 	snapshotCtx, cancel := mergeGenerationContext(generationCtx, ctx)
 	defer cancel()
-	type runtimeSnapshotResult struct {
-		snapshot EngineWorkerRuntimeSnapshot
-		err      error
-	}
-	response := make(chan runtimeSnapshotResult, 1)
-	if err := e.enqueueBlockingContext(ctx, engineCommand{run: func() {
-		e.drainCompletions()
-		snapshot, snapshotErr := e.buildSnapshotContext(snapshotCtx, true)
-		response <- runtimeSnapshotResult{
-			snapshot: EngineWorkerRuntimeSnapshot{Engine: snapshot, Generated: e.generator.Snapshot()},
-			err:      snapshotErr,
+	failure := func(err error) (EngineWorkerRuntimeSnapshot, error) {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else if generationCtx.Err() != nil {
+			err = errEngineNotRunning
 		}
-	}}); err != nil {
 		return EngineWorkerRuntimeSnapshot{}, err
 	}
 	select {
-	case result := <-response:
-		return result.snapshot, result.err
-	case <-ctx.Done():
-		return EngineWorkerRuntimeSnapshot{}, ctx.Err()
-	case <-generationCtx.Done():
-		return EngineWorkerRuntimeSnapshot{}, errEngineNotRunning
+	case e.snapshotGate <- struct{}{}:
+		defer func() { <-e.snapshotGate }()
+	case <-snapshotCtx.Done():
+		return failure(snapshotCtx.Err())
 	}
+	type runtimeSnapshotCapture struct {
+		snapshot EngineWorkerRuntimeSnapshot
+		sessions sessionSnapshotCapture
+		err      error
+	}
+	response := make(chan runtimeSnapshotCapture, 1)
+	if err := e.enqueueBlockingContext(snapshotCtx, engineCommand{run: func() {
+		if err := snapshotCtx.Err(); err != nil {
+			response <- runtimeSnapshotCapture{err: err}
+			return
+		}
+		e.drainCompletions()
+		sessions := e.sessions.captureSnapshot()
+		snapshot := EngineWorkerRuntimeSnapshot{
+			Engine: e.snapshotFromSessions(sessions.snapshot, true), Generated: e.generator.Snapshot(),
+			AttemptLinkDiagnostics: e.verifier.AttemptLinkDiagnostics(e.generation),
+		}
+		if err := snapshotCtx.Err(); err != nil {
+			clear(sessions.clients)
+			response <- runtimeSnapshotCapture{err: err}
+			return
+		}
+		response <- runtimeSnapshotCapture{snapshot: snapshot, sessions: sessions}
+	}}); err != nil {
+		return failure(err)
+	}
+	var captured runtimeSnapshotCapture
+	select {
+	case captured = <-response:
+	case <-snapshotCtx.Done():
+		return failure(snapshotCtx.Err())
+	}
+	if captured.err != nil {
+		return failure(captured.err)
+	}
+	// Client getters are live observations, not owner work. This call remains
+	// synchronous so Stop cannot close a client before its actual probe returns.
+	sessions, err := e.sessions.observeSnapshotQueues(snapshotCtx, captured.sessions)
+	if err != nil {
+		return failure(err)
+	}
+	captured.snapshot.Engine.TransportQueueDepth = sessions.QueueDepth
+	captured.snapshot.Engine.TransportQueueCapacity = sessions.QueueCapacity
+	captured.snapshot.Engine.TransportInflight = sessions.TransportInflight
+	captured.snapshot.Engine.TransportAdmissionRejected = sessions.TransportAdmissionRejected
+	if err := snapshotCtx.Err(); err != nil {
+		return failure(err)
+	}
+	e.lifecycleMu.Lock()
+	valid := e.running && e.accepting && e.generation == generation && e.generationCtx == generationCtx
+	e.lifecycleMu.Unlock()
+	if !valid {
+		return failure(errEngineNotRunning)
+	}
+	return captured.snapshot, nil
 }
 
 func (e *Engine) loop(commands <-chan engineCommand, stop <-chan struct{}, done chan<- struct{}) {
@@ -2452,7 +2675,6 @@ func (e *Engine) loop(commands <-chan engineCommand, stop <-chan struct{}, done 
 		e.lifecycleCandidateLeaseScanned = 0
 		e.activeChannels = nil
 		e.activePosition = nil
-		e.warmedActive = nil
 		e.warmingChannels = nil
 		e.pendingChannels = nil
 		e.pendingPosition = nil
@@ -2467,6 +2689,19 @@ func (e *Engine) loop(commands <-chan engineCommand, stop <-chan struct{}, done 
 		close(done)
 	}()
 	for {
+		if e.advanceJob != nil {
+			// Freeze one FIFO prefix. New commands cannot extend this share and
+			// starve the same private continuation under sustained control load.
+			prefix := min(len(commands), completionFairnessQuantum)
+			for range prefix {
+				command := <-commands
+				command.run()
+			}
+			if e.advanceJob != nil {
+				e.runAdvanceSlice(e.advanceJob)
+			}
+			continue
+		}
 		select {
 		case command := <-commands:
 			command.run()
@@ -2526,7 +2761,9 @@ func (e *Engine) sessionSendack(_ string, ack *frame.SendackPacket, verification
 }
 
 func (e *Engine) sessionAsyncSendError(_ string, clientSeq uint64, clientMsgNo string) {
-	e.enqueueSessionCompletion(engineCompletion{clientSeq: clientSeq, clientMsgNo: clientMsgNo})
+	observedAt := e.clock.Now()
+	e.verifier.ObserveAttemptErrorAt(clientMsgNo, clientSeq, observedAt)
+	e.enqueueSessionCompletion(engineCompletion{clientSeq: clientSeq, clientMsgNo: clientMsgNo, observedAt: observedAt})
 }
 
 func (e *Engine) enqueueSessionCompletion(completion engineCompletion) {
@@ -2569,6 +2806,10 @@ func (e *Engine) addSendWorkAt(intent TrafficIntent, attempt uint8, due, admitte
 // acquired atomically with final route validation. A capacity failure releases
 // that ownership before returning so a rejected grant cannot pin session churn.
 func (e *Engine) addLeasedSendWorkAt(intent TrafficIntent, attempt uint8, due time.Time) error {
+	return e.addLeasedSendWorkBefore(intent, attempt, due, time.Time{})
+}
+
+func (e *Engine) addLeasedSendWorkBefore(intent TrafficIntent, attempt uint8, due, deadline time.Time) error {
 	if e.futureCount() >= e.workCapacity {
 		capacityErr := e.recordRuntimeFailure(RuntimeFailureEngineQueueSaturated, uint64(e.workCapacity))
 		if attempt == 0 {
@@ -2576,7 +2817,7 @@ func (e *Engine) addLeasedSendWorkAt(intent TrafficIntent, attempt uint8, due ti
 		}
 		return capacityErr
 	}
-	work := &engineWork{due: due, kind: engineWorkSend, intent: intent, attempt: attempt, order: e.nextOrder}
+	work := &engineWork{due: due, dispatchDeadline: deadline, kind: engineWorkSend, intent: intent, attempt: attempt, order: e.nextOrder}
 	e.nextOrder++
 	heap.Push(&e.work, work)
 	e.queuedSends++
@@ -2598,9 +2839,9 @@ func (e *Engine) addWork(work *engineWork) error {
 	return nil
 }
 
-// addDeferredGroupRoute retains one accepted primary grant whose fixed group
+// addDeferredGroupRouteBefore retains one accepted primary grant whose fixed group
 // temporarily lacks the sender/recipient pair required by sampled delivery.
-func (e *Engine) addDeferredGroupRoute(intent TrafficIntent, now time.Time) error {
+func (e *Engine) addDeferredGroupRouteBefore(intent TrafficIntent, now, dispatchDeadline time.Time) error {
 	deadline, err := e.newEligibilityDeadline(now)
 	if err != nil {
 		return err
@@ -2610,7 +2851,7 @@ func (e *Engine) addDeferredGroupRoute(intent TrafficIntent, now time.Time) erro
 		return errEngineConfig
 	}
 	work := &engineWork{
-		due: due, eligibilityDeadline: deadline, kind: engineWorkGroupRoute, intent: intent,
+		due: due, eligibilityDeadline: deadline, dispatchDeadline: dispatchDeadline, kind: engineWorkGroupRoute, intent: intent,
 	}
 	if err := e.addWork(work); err != nil {
 		return err
@@ -2624,10 +2865,15 @@ func (e *Engine) retryDeferredGroupRoute(work *engineWork, now time.Time) error 
 		work.eligibilityDeadline.IsZero() || e.deferredGroupRoutes <= 0 {
 		return errEngineConfig
 	}
+	// Roster availability is established here, after any owner-command wait;
+	// it must not inherit an earlier scheduler sample as its dispatch origin.
+	if availableAt := e.clock.Now(); availableAt.After(now) {
+		now = availableAt
+	}
 	if !work.eligibilityDeadline.After(now) {
 		e.deferredGroupRoutes--
 		e.activityUnderDelivered++
-		return e.recordGroupUnderDelivery(work.intent)
+		return e.recordGroupUnderDelivery(work.intent, FailureCodeOfferedDeferredGroupEligibility)
 	}
 	admit := func(intent TrafficIntent) bool {
 		return e.sessions.acquireSendAndCorrelationLease(intent, now)
@@ -2642,7 +2888,7 @@ func (e *Engine) retryDeferredGroupRoute(work *engineWork, now time.Time) error 
 		if !work.due.After(now) || !work.due.Before(work.eligibilityDeadline) {
 			e.deferredGroupRoutes--
 			e.activityUnderDelivered++
-			return e.recordGroupUnderDelivery(work.intent)
+			return e.recordGroupUnderDelivery(work.intent, FailureCodeOfferedDeferredGroupEligibility)
 		}
 		if err := e.addWork(work); err != nil {
 			e.deferredGroupRoutes--
@@ -2651,7 +2897,20 @@ func (e *Engine) retryDeferredGroupRoute(work *engineWork, now time.Time) error 
 		return nil
 	}
 	e.deferredGroupRoutes--
-	return e.addLeasedSendWorkAt(routed, 0, now)
+	due, deadline := now, work.dispatchDeadline
+	if !deadline.IsZero() {
+		// Missing roster members retain their existing bounded eligibility wait.
+		// Recovery may not send before the planned arrival. After that arrival,
+		// only time spent waiting to dispatch an eligible route is scheduler lag.
+		if plannedDue := deadline.Add(-grantDispatchTolerance); plannedDue.After(due) {
+			due = plannedDue
+		}
+		deadline = due.Add(grantDispatchTolerance)
+		if deadline.After(work.eligibilityDeadline) {
+			deadline = work.eligibilityDeadline
+		}
+	}
+	return e.addLeasedSendWorkBefore(routed, 0, due, deadline)
 }
 
 func (e *Engine) addActivity(work *engineWork) error {
@@ -2695,7 +2954,7 @@ func (e *Engine) newEligibilityDeadline(due time.Time) (time.Time, error) {
 	return deadline, nil
 }
 
-func (e *Engine) futureCount() int { return len(e.work) + len(e.activity) }
+func (e *Engine) futureCount() int { return len(e.work) + len(e.activity) + e.admissionOutstanding }
 
 func (e *Engine) observeWorkPeak() {
 	if current := e.futureCount(); current > e.workPeak {
@@ -2703,73 +2962,24 @@ func (e *Engine) observeWorkPeak() {
 	}
 }
 
-func (e *Engine) advance(ctx context.Context, now time.Time) advanceResult {
-	if err := ctx.Err(); err != nil {
-		return advanceResult{err: err}
-	}
-	e.now = now
-	e.verifier.expireCorrelations(now, func(clientMsgNo string) {
-		e.sessions.releaseCorrelationLease(clientMsgNo)
-	})
-	e.drainCompletions()
-	var result advanceResult
-	sentWorkSinceYield := 0
-	generationTerminal := false
-	for result.processed < e.maxWork {
-		workDue := len(e.work) > 0 && !e.work[0].due.After(now)
-		retryDue := e.retries != nil && e.retries.due(now)
-		if !workDue && !retryDue {
-			break
-		}
-		processedSend := false
-		var workErr error
-		if retryDue && (!workDue || !e.work[0].due.Before(e.retries.entries[0].Due)) {
-			retries := e.retries.PopDue(now, 1)
-			if len(retries) == 1 {
-				processedSend = true
-				workErr = e.processAttempt(ctx, retries[0].Intent, retries[0].Attempt.Attempt, now)
-			}
-		} else {
-			work := heap.Pop(&e.work).(*engineWork)
-			if work.kind == engineWorkSend {
-				e.queuedSends--
-				processedSend = true
-			}
-			workErr = e.processWork(ctx, work, now)
-		}
-		result.err = errors.Join(result.err, workErr)
-		result.processed++
-		e.drainCompletions()
-		if runtimeFailureTerminatesGeneration(workErr) {
-			generationTerminal = true
-			break
-		}
-		if processedSend {
-			sentWorkSinceYield++
-		}
-		if sentWorkSinceYield >= completionFairnessQuantum {
-			if len(e.inflight) > 0 {
-				runtime.Gosched()
-				e.drainCompletions()
-			}
-			sentWorkSinceYield = 0
-		}
-	}
-	if !generationTerminal && ((len(e.work) > 0 && !e.work[0].due.After(now)) || (e.retries != nil && e.retries.due(now))) {
-		result.err = errors.Join(result.err, e.recordRuntimeFailure(RuntimeFailureEngineCPUSaturated, uint64(e.maxWork)))
-	}
-	return result
+func (e *Engine) drainCompletions() {
+	e.drainCompletionBatch(completionFairnessQuantum)
 }
 
-func (e *Engine) drainCompletions() {
-	for {
+// drainCompletionBatch gives completion work a fixed share of an owner turn.
+// A busy producer cannot keep an already-admitted grant or SEND out forever.
+func (e *Engine) drainCompletionBatch(limit int) uint64 {
+	var count uint64
+	for count < uint64(limit) {
 		select {
 		case completion := <-e.completions:
 			e.observeCompletion(completion)
+			count++
 		default:
-			return
+			return count
 		}
 	}
+	return count
 }
 
 func (e *Engine) observeCompletion(completion engineCompletion) {
@@ -2777,7 +2987,7 @@ func (e *Engine) observeCompletion(completion engineCompletion) {
 	case completion.ack != nil:
 		_ = e.observeSendack(completion.ack, completion.verificationErr)
 	case completion.clientMsgNo != "":
-		_ = e.verifier.ResolveAttemptError(completion.clientMsgNo, completion.clientSeq)
+		_ = e.verifier.ResolveAttemptErrorAt(completion.clientMsgNo, completion.clientSeq, completion.observedAt)
 		inflight := e.inflight[completion.clientMsgNo]
 		if inflight != nil && inflight.currentClientSeq == completion.clientSeq {
 			_ = e.scheduleRetry(inflight, e.clock.Now(), retryExhaustedTransportError)
@@ -2788,7 +2998,31 @@ func (e *Engine) observeCompletion(completion engineCompletion) {
 func (e *Engine) processWork(ctx context.Context, work *engineWork, now time.Time) error {
 	switch work.kind {
 	case engineWorkSend:
-		return e.processAttempt(ctx, work.intent, work.attempt, now)
+		var dispatchFailure FailureCode
+		if !work.dispatchDeadline.IsZero() {
+			// Keep the original strict deadline and short-circuit clock reads.
+			if now.After(work.dispatchDeadline) {
+				dispatchFailure = FailureCodeOfferedDispatchSampledDeadline
+			} else {
+				fresh := e.clock.Now()
+				if fresh.After(work.dispatchDeadline) {
+					dispatchFailure = FailureCodeOfferedDispatchFreshDeadline
+					e.recordDriverMiss(work, now, fresh)
+				}
+			}
+		}
+		if dispatchFailure != 0 {
+			e.recordDriverCPUDeadlineMiss(dispatchFailure)
+			e.activityUnderDelivered++
+			e.releaseMetaCreateCandidate(work.intent)
+			return errors.Join(
+				e.recordUnderDelivery(dispatchFailure, 1),
+				e.settleLifecycleInitialActivity(work.intent),
+				e.releaseUnstartedSendLease(work.intent),
+			)
+		}
+		return e.queueAttempt(work.intent, work.attempt, now, work.dispatchDeadline,
+			e.newDriverSDKAdmissionTrace(work.due, now, work.dispatchDeadline))
 	case engineWorkTimeout:
 		inflight := e.inflight[work.intent.Logical.ClientMsgNo]
 		if inflight == nil || inflight.attempt != work.attempt || inflight.currentClientSeq != work.clientSeq {
@@ -2887,7 +3121,7 @@ func (e *Engine) expireLifecycleWork(work *engineWork, now time.Time) error {
 		return nil
 	}
 	e.activityUnderDelivered++
-	return e.recordRuntimeFailure(RuntimeFailureUnderDelivery, 1)
+	return e.recordUnderDelivery(FailureCodeOfferedLifecycleEligibility, 1)
 }
 
 // installLifecycleTimer replaces only the current channel generation and
@@ -3340,24 +3574,46 @@ func (e *Engine) completeLifecycleTimer(work *engineWork, now time.Time) error {
 }
 
 func (e *Engine) processAttempt(ctx context.Context, intent TrafficIntent, attempt uint8, now time.Time) error {
-	logical := intent.Logical
-	inflight := e.inflight[logical.ClientMsgNo]
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return e.queueAttempt(intent, attempt, now, time.Time{}, nil)
+}
+
+// startSDKAttempt runs on the owner only when an executor can call the SDK.
+// Queued tickets have no verifier SEND or attempt clock before this transition.
+func (e *Engine) startSDKAttempt(intent TrafficIntent, attempt uint8, now, dispatchDeadline time.Time, diagnostic *driverSDKAdmissionTrace) engineAdmissionStart {
+	// The execution deadline and attempt registration share one fresh sample,
+	// avoiding both an extra clock read and different admission origins.
 	attemptAt := e.clock.Now()
+	rawAttemptAt := attemptAt
 	if attemptAt.Before(now) {
 		attemptAt = now
 	}
+	if !dispatchDeadline.IsZero() && attemptAt.After(dispatchDeadline) {
+		e.activityUnderDelivered++
+		e.releaseMetaCreateCandidate(intent)
+		err := errors.Join(
+			e.recordUnderDelivery(FailureCodeOfferedDispatchFreshDeadline, 1),
+			e.settleLifecycleInitialActivity(intent),
+			e.releaseUnstartedSendLease(intent),
+		)
+		e.recordDriverSDKAdmissionMiss(diagnostic, rawAttemptAt, attemptAt, dispatchDeadline)
+		return engineAdmissionStart{err: err}
+	}
+	logical := intent.Logical
+	inflight := e.inflight[logical.ClientMsgNo]
 	if attempt == 0 {
 		if inflight != nil {
-			return errors.Join(errEngineConfig, e.releaseUnstartedSendLease(intent))
+			return engineAdmissionStart{err: errors.Join(errEngineConfig, e.releaseUnstartedSendLease(intent))}
 		}
 		if len(e.inflight) >= e.inflightCapacity {
-			return errors.Join(
+			return engineAdmissionStart{err: errors.Join(
 				e.recordRuntimeFailure(RuntimeFailureInflightSaturated, uint64(e.inflightCapacity)),
-				e.releaseUnstartedSendLease(intent),
-			)
+				e.releaseUnstartedSendLease(intent))}
 		}
 		if err := e.verifier.RegisterSend(logical, attemptAt, sendLatencyClassForIntent(intent)); err != nil {
-			return errors.Join(err, e.releaseUnstartedSendLease(intent))
+			return engineAdmissionStart{err: errors.Join(err, e.releaseUnstartedSendLease(intent))}
 		}
 		inflight = &engineInflight{intent: intent, senderLeaseUID: logical.Sender}
 		e.inflight[logical.ClientMsgNo] = inflight
@@ -3365,23 +3621,36 @@ func (e *Engine) processAttempt(ctx context.Context, intent TrafficIntent, attem
 			e.inflightPeak = len(e.inflight)
 		}
 	} else if inflight == nil {
-		return nil
+		return engineAdmissionStart{}
 	}
 	inflight.retryScheduled = false
 	attemptPlan, err := e.retry.Attempt(logical, attempt)
 	if err != nil {
-		return e.abortHarness(inflight, err)
+		return engineAdmissionStart{err: e.abortHarness(inflight, err)}
 	}
 	if intent.Packet == nil || e.nextClientSeq >= math.MaxUint32 {
-		return e.abortHarness(inflight, errEngineConfig)
+		return engineAdmissionStart{err: e.abortHarness(inflight, errEngineConfig)}
 	}
 	e.nextClientSeq++
 	clientSeq := e.nextClientSeq
-	if err := e.verifier.ObserveAttempt(logical, attemptPlan, clientSeq); err != nil {
-		return e.abortHarness(inflight, err)
+	budget := e.attemptTimeoutFor(intent)
+	if attempt == 0 && e.firstAttemptTimeout != 0 {
+		budget = e.firstAttemptTimeout
+	}
+	deadline := attemptAt.Add(budget)
+	registration := AttemptLinkRegistration{}
+	if attempt == 0 && e.verifier.attemptLinkEnabled() {
+		registration.ConnectFingerprint = e.sessions.sendConnectionFingerprint(logical.Sender)
+	}
+	completion, err := e.verifier.admitEngineAttemptWithDeadline(logical, attemptPlan, clientSeq, deadline, registration)
+	if err != nil {
+		return engineAdmissionStart{err: e.abortHarness(inflight, err)}
+	}
+	if completion != nil {
+		return engineAdmissionStart{err: e.settleVerifiedSendCompletion(inflight, completion)}
 	}
 	if !inflight.registerClientSeq(clientSeq, attemptAt) {
-		return e.abortHarness(inflight, errEngineConfig)
+		return engineAdmissionStart{err: e.abortHarness(inflight, errEngineConfig)}
 	}
 	inflight.attempt = attempt
 	inflight.currentClientSeq = clientSeq
@@ -3390,23 +3659,39 @@ func (e *Engine) processAttempt(ctx context.Context, intent TrafficIntent, attem
 	}
 	packet := *intent.Packet
 	packet.ClientSeq = clientSeq
-	if err := e.sessions.TrySend(ctx, logical.Sender, &packet); err != nil {
-		if ctx != nil && ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	return engineAdmissionStart{packet: &packet, inflight: inflight, attemptAt: attemptAt, deadline: deadline}
+}
+
+// finishSDKAttempt rejoins the owner. An ACK may already have settled the exact
+// inflight object, so a delayed SDK return must not recreate a timeout or retry.
+func (e *Engine) finishSDKAttempt(ctx context.Context, intent TrafficIntent, attempt uint8, started engineAdmissionStart, sendErr error) error {
+	logical := intent.Logical
+	inflight := started.inflight
+	if e.inflight[logical.ClientMsgNo] != inflight {
+		return nil
+	}
+	if err := sendErr; err != nil {
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return e.cancelAttempt(inflight)
 		}
-		resolve := e.verifier.ResolveAttemptError
+		resolve := e.verifier.ResolveAttemptErrorAt
 		cause := retryExhaustedTransportError
 		if errors.Is(err, wkclient.ErrSendQueueFull) {
-			resolve = e.verifier.ResolveAttemptLocalAdmissionError
+			resolve = e.verifier.ResolveAttemptLocalAdmissionErrorAt
 			cause = retryExhaustedLocalAdmission
 		}
-		return errors.Join(resolve(logical.ClientMsgNo, clientSeq), e.scheduleRetry(inflight, attemptAt, cause))
+		return errors.Join(resolve(logical.ClientMsgNo, started.packet.ClientSeq, e.clock.Now()), e.scheduleRetry(inflight, started.attemptAt, cause))
 	}
-	deadline := attemptAt.Add(e.attemptTimeoutFor(intent))
-	if deadline.Before(attemptAt) {
+	// The session drain may resolve a nonterminal transport error before this
+	// call returns. Its retry already owns the next transition; do not recreate
+	// the resolved attempt's timeout or consume another work credit.
+	if inflight.retryScheduled {
+		return nil
+	}
+	if started.deadline.Before(started.attemptAt) {
 		return e.abortHarness(inflight, errEngineConfig)
 	}
-	timeout := &engineWork{due: deadline, kind: engineWorkTimeout, intent: intent, attempt: attempt, clientSeq: clientSeq}
+	timeout := &engineWork{due: started.deadline, kind: engineWorkTimeout, intent: intent, attempt: attempt, clientSeq: started.packet.ClientSeq}
 	if err := e.addWork(timeout); err != nil {
 		return e.abortHarness(inflight, err)
 	}
@@ -3428,7 +3713,7 @@ func sendLatencyClassForIntent(intent TrafficIntent) SendLatencyClass {
 	return SendLatencyHot
 }
 
-// attemptTimeoutFor selects the bounded first-attempt deadline from the
+// attemptTimeoutFor selects the bounded wait for each attempt from the
 // intent's already-proven hot or cold lifecycle classification.
 func (e *Engine) attemptTimeoutFor(intent TrafficIntent) time.Duration {
 	if intent.ColdAttempt || intent.MetaCreateCandidate || intent.Domain == LogicalDomainRevisit {
@@ -3444,7 +3729,7 @@ func (e *Engine) cancelAttempt(inflight *engineInflight) error {
 	logical := inflight.intent.Logical
 	e.cancelAttemptTimeout(inflight)
 	e.retries.cancel(logical.ClientMsgNo)
-	e.completeMetaCreate(inflight.intent, false)
+	e.releaseMetaCreateCandidate(inflight.intent)
 	if err := e.verifier.abortSendHarness(logical); err != nil {
 		return err
 	}
@@ -3457,7 +3742,7 @@ func (e *Engine) scheduleRetry(inflight *engineInflight, now time.Time, cause re
 		return nil
 	}
 	e.cancelAttemptTimeout(inflight)
-	retry, err := e.retries.Schedule(inflight.intent, inflight.attempt, now)
+	retry, err := e.retries.scheduleWithRetained(inflight.intent, inflight.attempt, now, e.admissionQueued-e.admissionInitialQueued)
 	if err == nil {
 		_ = retry
 		inflight.retryScheduled = true
@@ -3468,8 +3753,11 @@ func (e *Engine) scheduleRetry(inflight *engineInflight, now time.Time, cause re
 			return e.abortHarness(inflight, e.recordRuntimeFailure(RuntimeFailureTransportAdmissionSaturated, 1))
 		}
 		logical := inflight.intent.Logical
-		e.completeMetaCreate(inflight.intent, false)
-		terminalErr := e.verifier.completeRetryExhausted(logical, cause)
+		completion, terminalErr := e.verifier.completeEngineTerminalOrAcknowledged(logical, TerminalSendRetryExhausted, cause)
+		if completion != nil {
+			return e.settleVerifiedSendCompletion(inflight, completion)
+		}
+		e.releaseMetaCreateCandidate(inflight.intent)
 		_ = e.verifier.ReleaseSendAt(logical, e.clock.Now())
 		e.releaseCorrelationLease(inflight.intent)
 		removeErr := e.removeInflight(inflight)
@@ -3481,6 +3769,19 @@ func (e *Engine) scheduleRetry(inflight *engineInflight, now time.Time, cause re
 		return e.abortHarness(inflight, err)
 	}
 	return e.abortHarness(inflight, err)
+}
+
+// settleVerifiedSendCompletion runs only owner bookkeeping for an ACK already
+// verified on its transport clock. No verifier evidence is replayed, and the
+// queued callback later observes that this exact inflight owner was released.
+func (e *Engine) settleVerifiedSendCompletion(inflight *engineInflight, completion *verifiedSendCompletion) error {
+	if inflight == nil || completion == nil || !inflight.hasClientSeq(completion.clientSeq) || completion.messageID <= 0 || completion.messageSeq == 0 {
+		return e.abortHarness(inflight, errEngineConfig)
+	}
+	return e.observeSendack(&frame.SendackPacket{
+		ClientSeq: completion.clientSeq, ClientMsgNo: inflight.intent.Logical.ClientMsgNo,
+		MessageID: completion.messageID, MessageSeq: completion.messageSeq, ReasonCode: frame.ReasonSuccess,
+	}, nil)
 }
 
 func (e *Engine) observeSendack(ack *frame.SendackPacket, verificationErr error) error {
@@ -3503,8 +3804,11 @@ func (e *Engine) observeSendack(ack *frame.SendackPacket, verificationErr error)
 			logical := inflight.intent.Logical
 			e.cancelAttemptTimeout(inflight)
 			e.retries.cancel(ack.ClientMsgNo)
-			e.completeMetaCreate(inflight.intent, false)
-			terminalErr := e.verifier.CompleteTerminal(logical, TerminalSendNonRetriable)
+			completion, terminalErr := e.verifier.completeEngineTerminalOrAcknowledged(logical, TerminalSendNonRetriable, 0)
+			if completion != nil {
+				return e.settleVerifiedSendCompletion(inflight, completion)
+			}
+			e.releaseMetaCreateCandidate(inflight.intent)
 			_ = e.verifier.ReleaseSendAt(logical, e.clock.Now())
 			e.releaseCorrelationLease(inflight.intent)
 			removeErr := e.removeInflight(inflight)
@@ -3521,19 +3825,19 @@ func (e *Engine) observeSendack(ack *frame.SendackPacket, verificationErr error)
 		}
 		var lifecycleErr error
 		lifecycleErr = errors.Join(lifecycleErr, e.completeGroupMetaCreate(inflight.intent))
-		if inflight.intent.ColdAttempt {
-			e.markActiveWarmed(inflight.intent.ChannelID)
-		}
 		if inflight.intent.MetaCreateCandidate {
-			e.completeMetaCreate(inflight.intent, true)
 			hashSlot := lifecycleHashSlotForKey(inflight.intent.ChannelID, formalHashSlots)
 			if inflight.intent.Kind != TrafficPerson || inflight.intent.ChannelID == "" ||
 				e.metaCreatePersonByHashSlot[hashSlot] == math.MaxUint64 {
+				e.releaseMetaCreateCandidate(inflight.intent)
 				e.harnessInvalid++
 				lifecycleErr = errEngineConfig
 			} else {
 				e.metaCreatePersonByHashSlot[hashSlot]++
+				e.markPersonChannelWarmed(inflight.intent.ChannelID, true)
 			}
+		} else if inflight.intent.Kind == TrafficPerson && inflight.intent.ColdAttempt {
+			e.markPersonChannelWarmed(inflight.intent.ChannelID, false)
 		}
 		if lifecycle := e.lifecycleByChannel[inflight.intent.ChannelID]; lifecycle != nil &&
 			(inflight.intent.lifecycleTimerToken == 0 || inflight.intent.lifecycleTimerToken == lifecycle.lifecycleTimerToken) {
@@ -3569,8 +3873,11 @@ func (e *Engine) observeSendack(ack *frame.SendackPacket, verificationErr error)
 	}
 	e.cancelAttemptTimeout(inflight)
 	e.retries.cancel(ack.ClientMsgNo)
-	e.completeMetaCreate(inflight.intent, false)
-	terminalErr := e.verifier.CompleteTerminal(logical, TerminalSendNonRetriable)
+	completion, terminalErr := e.verifier.completeEngineTerminalOrAcknowledged(logical, TerminalSendNonRetriable, 0)
+	if completion != nil {
+		return errors.Join(verificationErr, e.settleVerifiedSendCompletion(inflight, completion))
+	}
+	e.releaseMetaCreateCandidate(inflight.intent)
 	releaseErr := e.verifier.ReleaseSendAt(logical, e.clock.Now())
 	e.releaseCorrelationLease(inflight.intent)
 	removeErr := e.removeInflight(inflight)
@@ -3623,7 +3930,7 @@ func (e *Engine) abortHarness(inflight *engineInflight, cause error) error {
 		logical := inflight.intent.Logical
 		e.cancelAttemptTimeout(inflight)
 		e.retries.cancel(logical.ClientMsgNo)
-		e.completeMetaCreate(inflight.intent, false)
+		e.releaseMetaCreateCandidate(inflight.intent)
 		_ = e.verifier.abortSendHarness(logical)
 		e.releaseCorrelationLease(inflight.intent)
 		cause = errors.Join(cause, e.removeInflight(inflight))
@@ -3659,26 +3966,26 @@ func (e *Engine) removeInflight(inflight *engineInflight) error {
 	return nil
 }
 
-func (e *Engine) completeMetaCreate(intent TrafficIntent, success bool) {
+func (e *Engine) releaseMetaCreateCandidate(intent TrafficIntent) {
 	if intent.Kind != TrafficPerson || !intent.MetaCreateCandidate || intent.ChannelID == "" {
 		return
 	}
 	delete(e.warmingChannels, intent.ChannelID)
-	if success {
-		if _, active := e.activePosition[intent.ChannelID]; active {
-			e.warmedActive[intent.ChannelID] = struct{}{}
-		}
-	}
 }
 
-func (e *Engine) markActiveWarmed(channelID string) {
-	if channelID == "" {
-		return
+// markPersonChannelWarmed retains the active acknowledgement or an already
+// counted pending create. A pending follower cannot release another SEND's
+// candidate while that SEND is queued, inflight, or retrying.
+func (e *Engine) markPersonChannelWarmed(channelID string, countedFirstCreate bool) {
+	if position, active := e.activePosition[channelID]; active {
+		e.activeChannels[position].warmed = true
+	} else if position, pending := e.pendingPosition[channelID]; pending {
+		if !countedFirstCreate {
+			return
+		}
+		e.pendingChannels[position].active.warmed = true
 	}
 	delete(e.warmingChannels, channelID)
-	if _, active := e.activePosition[channelID]; active {
-		e.warmedActive[channelID] = struct{}{}
-	}
 }
 
 func (e *Engine) cancelAttemptTimeout(inflight *engineInflight) {
@@ -3917,7 +4224,8 @@ func (e *Engine) routePersonGrantWithAdmission(grant TrafficIntent, now time.Tim
 			continue
 		}
 		_, warming := e.warmingChannels[activity.intent.ChannelID]
-		_, warmed := e.warmedActive[activity.intent.ChannelID]
+		position, active := e.activePosition[activity.intent.ChannelID]
+		warmed := active && e.activeChannels[position].warmed
 		activity.intent.ColdAttempt = !warmed
 		if activity.intent.MetaCreateCandidate && (warming || warmed) {
 			activity.intent.MetaCreateCandidate = false
@@ -3980,7 +4288,7 @@ func (e *Engine) routePersonGrantWithAdmission(grant TrafficIntent, now time.Tim
 			return routed, nil
 		}
 	}
-	return TrafficIntent{}, e.recordRuntimeFailure(RuntimeFailureUnderDelivery, uint64(len(e.activeChannels)))
+	return TrafficIntent{}, e.recordUnderDelivery(FailureCodeOfferedPersonRouteUnavailable, uint64(len(e.activeChannels)))
 }
 
 func (e *Engine) routeActivePersonGrant(grant TrafficIntent, now time.Time, correlate, requireUnreserved bool, admit grantRouteAdmission) (TrafficIntent, bool, error) {
@@ -3989,7 +4297,7 @@ func (e *Engine) routeActivePersonGrant(grant TrafficIntent, now time.Time, corr
 		active := e.activeChannels[position]
 		channelID := active.edge.PersonChannelID
 		_, warming := e.warmingChannels[channelID]
-		_, warmed := e.warmedActive[channelID]
+		warmed := active.warmed
 		sender, err := SenderFor(active.direction, grant.Logical.LogicalSend, active.edge.OwnerUID, active.edge.PeerUID)
 		if err != nil {
 			return TrafficIntent{}, false, err
@@ -4051,6 +4359,7 @@ func (e *Engine) beginGrantRouting() {
 }
 
 func (e *Engine) endGrantRouting() {
+	e.firstGrantPersonSenders = nil
 	clear(e.grantSenders)
 	e.grantRoutingActive = false
 }
@@ -4105,7 +4414,7 @@ func (e *Engine) expireActivity(activity *engineWork, now time.Time) error {
 		return e.settleLifecycleInitialActivity(activity.intent)
 	}
 	e.activityUnderDelivered++
-	return errors.Join(e.settleLifecycleInitialActivity(activity.intent), e.recordRuntimeFailure(RuntimeFailureUnderDelivery, 1))
+	return errors.Join(e.settleLifecycleInitialActivity(activity.intent), e.recordUnderDelivery(FailureCodeOfferedActivityEligibility, 1))
 }
 
 func (e *Engine) addActiveChannel(channel engineActiveChannel) {
@@ -4130,7 +4439,6 @@ func (e *Engine) removeActiveChannel(channelID string) bool {
 	e.activeChannels[last] = engineActiveChannel{}
 	e.activeChannels = e.activeChannels[:last]
 	delete(e.activePosition, channelID)
-	delete(e.warmedActive, channelID)
 	delete(e.warmingChannels, channelID)
 	if len(e.activeChannels) == 0 {
 		e.activeCursor = 0
@@ -4191,7 +4499,7 @@ func (e *Engine) routeGroupGrantWithAdmission(grant TrafficIntent, now time.Time
 		return TrafficIntent{}, err
 	}
 	if !available {
-		return TrafficIntent{}, e.recordGroupUnderDelivery(grant)
+		return TrafficIntent{}, e.recordGroupUnderDelivery(grant, FailureCodeOfferedGroupRouteUnavailable)
 	}
 	return routed, nil
 }
@@ -4230,19 +4538,30 @@ func (e *Engine) routeGroupGrantCandidate(grant TrafficIntent, now time.Time) (T
 	if err != nil {
 		return TrafficIntent{}, err
 	}
-	excluded := func(uid string) bool { return !e.grantSenderAvailable(uid) }
-	sender, ok := e.sessions.onlineGroupMemberExcluding(group, grant.Logical.LogicalSend, correlate, now, excluded)
-	if !ok && group.Category != GroupVeryLarge {
-		var routedIndex uint64
-		sender, routedIndex, ok = e.sessions.onlineGroupMemberInCategoryExcluding(
-			group.Category, grant.Logical.LogicalSend, correlate, e.workerID, now, excluded,
-		)
-		if ok {
-			group, err = e.generator.catalog.Group(routedIndex)
-			if err != nil {
-				return TrafficIntent{}, err
+	var sender SessionLogin
+	preferOutsidePerson := len(e.firstGrantPersonSenders) != 0
+	for {
+		excluded := func(uid string) bool {
+			_, neededByPerson := e.firstGrantPersonSenders[uid]
+			return !e.grantSenderAvailable(uid) || (preferOutsidePerson && neededByPerson)
+		}
+		sender, ok = e.sessions.onlineGroupMemberExcluding(group, grant.Logical.LogicalSend, correlate, now, excluded)
+		if !ok && group.Category != GroupVeryLarge {
+			var routedIndex uint64
+			sender, routedIndex, ok = e.sessions.onlineGroupMemberInCategoryExcluding(
+				group.Category, grant.Logical.LogicalSend, correlate, e.workerID, now, excluded,
+			)
+			if ok {
+				group, err = e.generator.catalog.Group(routedIndex)
+				if err != nil {
+					return TrafficIntent{}, err
+				}
 			}
 		}
+		if ok || !preferOutsidePerson {
+			break
+		}
+		preferOutsidePerson = false
 	}
 	if !ok && e.grantRoutingActive {
 		sender, ok = e.sessions.onlineGroupMemberExcluding(group, grant.Logical.LogicalSend, correlate, now, nil)
@@ -4305,7 +4624,7 @@ func (e *Engine) admitDueCanary(now time.Time, admit grantRouteAdmission) error 
 		if now.Sub(e.canaryUnavailableSince) < e.activityEligibilityWindow {
 			return nil
 		}
-		return e.recordGroupUnderDelivery(canary)
+		return e.recordGroupUnderDelivery(canary, FailureCodeOfferedCanaryEligibility)
 	}
 	if err := e.addLeasedSendWorkAt(routed, 0, now); err != nil {
 		return err
@@ -4314,7 +4633,7 @@ func (e *Engine) admitDueCanary(now time.Time, admit grantRouteAdmission) error 
 	return e.generator.commitCanary()
 }
 
-func (e *Engine) recordGroupUnderDelivery(intent TrafficIntent) error {
+func (e *Engine) recordGroupUnderDelivery(intent TrafficIntent, code FailureCode) error {
 	groupIndex, ok := e.generator.catalog.IndexFromGroupID(intent.ChannelID)
 	if !ok {
 		return errEngineConfig
@@ -4323,17 +4642,23 @@ func (e *Engine) recordGroupUnderDelivery(intent TrafficIntent) error {
 	if err != nil {
 		return errEngineConfig
 	}
-	return e.recordRuntimeFailure(RuntimeFailureUnderDelivery, uint64(group.MemberCount))
+	return e.recordUnderDelivery(code, uint64(group.MemberCount))
 }
 
+// cleanupInflight runs after Stop joined all session drains and drained owner
+// callbacks, so strict session-closed completion cannot race a new ACK here.
 func (e *Engine) cleanupInflight() {
 	for _, inflight := range e.inflight {
 		logical := inflight.intent.Logical
-		e.completeMetaCreate(inflight.intent, false)
-		if err := e.verifier.CompleteTerminal(logical, TerminalSendSessionClosed); err != nil {
-			_ = e.verifier.abortSendHarness(logical)
-		} else {
+		e.releaseMetaCreateCandidate(inflight.intent)
+		terminalErr := e.verifier.CompleteTerminal(logical, TerminalSendSessionClosed)
+		// The strict verifier returns this exact product error after recording
+		// the terminal result. Other errors prove no successful state change.
+		recorded, ok := terminalErr.(*VerificationError)
+		if ok && recorded.Classification() == SyncClassificationProductFailure && recorded.Code() == FailureCodeTerminalSend {
 			_ = e.verifier.ReleaseSendAt(logical, e.clock.Now())
+		} else {
+			_ = e.verifier.abortSendHarness(logical)
 		}
 		e.releaseCorrelationLease(inflight.intent)
 		_ = e.removeInflight(inflight)
@@ -4361,7 +4686,7 @@ func (e *Engine) cleanupQueuedSendLeases() {
 	e.deferredGroupRoutes = 0
 	if deferredGroupRoutes > 0 {
 		e.activityUnderDelivered += deferredGroupRoutes
-		_ = e.recordRuntimeFailure(RuntimeFailureUnderDelivery, deferredGroupRoutes)
+		_ = e.recordUnderDelivery(FailureCodeOfferedCleanupDeferredGroup, deferredGroupRoutes)
 	}
 }
 
@@ -4384,8 +4709,16 @@ func (e *Engine) cleanupPendingActivities() {
 	e.activityFutureCanceled += futureCanceled
 	if underDelivered > 0 {
 		e.activityUnderDelivered += underDelivered
-		_ = e.recordRuntimeFailure(RuntimeFailureUnderDelivery, underDelivered)
+		_ = e.recordUnderDelivery(FailureCodeOfferedCleanupPendingActivity, underDelivered)
 	}
+}
+
+// recordUnderDelivery identifies the source branch without changing aggregate
+// harness classification or the branch's original count/member-count units.
+func (e *Engine) recordUnderDelivery(code FailureCode, value uint64) error {
+	e.harnessInvalid++
+	_ = e.evidence.Record(EvidenceEvent{Class: FailureClassHarness, Stage: EvidenceStageCapacity, Code: code, Value: value})
+	return &RuntimeError{code: RuntimeFailureUnderDelivery}
 }
 
 func (e *Engine) recordRuntimeFailure(code RuntimeFailureCode, value uint64) error {
@@ -4433,6 +4766,11 @@ func (e *Engine) buildSnapshotContext(ctx context.Context, running bool) (Engine
 	if err != nil {
 		return EngineSnapshot{}, err
 	}
+	return e.snapshotFromSessions(sessions, running), nil
+}
+
+// snapshotFromSessions reads only owner state and an already captured pool view.
+func (e *Engine) snapshotFromSessions(sessions SessionPoolSnapshot, running bool) EngineSnapshot {
 	retries := RetrySchedulerSnapshot{}
 	if e.retries != nil {
 		retries = e.retries.Snapshot()
@@ -4452,14 +4790,16 @@ func (e *Engine) buildSnapshotContext(ctx context.Context, running bool) (Engine
 		SendWriteToAckLatency:      sessions.SendWriteToAckLatency,
 		MetaCreatePersonByHashSlot: e.metaCreatePersonByHashSlot,
 		MetaCreateGroupByHashSlot:  e.metaCreateGroupByHashSlot,
-		QueueCurrent:               e.queuedSends + e.deferredGroupRoutes, FutureCurrent: e.futureCount(),
+		QueueCurrent:               e.queuedSends + e.deferredGroupRoutes + e.admissionInitialQueued, FutureCurrent: e.futureCount(),
 		ActivityCurrent: len(e.activity), DeferredGroupRoutes: e.deferredGroupRoutes,
 		ActivityUnderDelivered:  e.activityUnderDelivered,
 		ActivityFutureCanceled:  e.activityFutureCanceled,
 		ActivityPlannedCanceled: e.activityPlannedCanceled,
 		QueuePeak:               e.workPeak, QueueCapacity: e.workCapacity,
-		RetryQueueDepth: retries.Depth, RetryQueuePeak: retries.Peak, RetryQueueCapacity: e.retryCapacity,
+		RetryQueueDepth: retries.Depth + e.admissionQueued - e.admissionInitialQueued,
+		RetryQueuePeak:  retries.Peak, RetryQueueCapacity: e.retryCapacity,
 		InflightCurrent: len(e.inflight), InflightPeak: e.inflightPeak, InflightCapacity: e.inflightCapacity,
+		AdmissionPending:    e.admissionOutstanding,
 		TransportQueueDepth: sessions.QueueDepth, TransportQueueCapacity: sessions.QueueCapacity,
 		TransportInflight: sessions.TransportInflight, TransportAdmissionRejected: sessions.TransportAdmissionRejected,
 		RelationshipLookback:  MaxForwardRelationships,
@@ -4485,7 +4825,7 @@ func (e *Engine) buildSnapshotContext(ctx context.Context, running bool) (Engine
 	if e.retries != nil && len(e.retries.entries) > 0 {
 		snapshot.NextRetryAt = e.retries.entries[0].Due
 	}
-	return snapshot, nil
+	return snapshot
 }
 
 func (e *Engine) emptySnapshot(running bool) EngineSnapshot {
@@ -4499,4 +4839,12 @@ func (e *Engine) emptySnapshot(running bool) EngineSnapshot {
 		GatewayConnectLatency: newWorkerHistogramSnapshot(), ConversationSyncLatency: newWorkerHistogramSnapshot(),
 		SendPendingToWriteLatency: newWorkerHistogramSnapshot(), SendWriteToAckLatency: newWorkerHistogramSnapshot(),
 	}
+}
+
+// sessionAsyncSendErrorWithEvidence keeps the original single Engine clock
+// observation; only the immutable connection scope is new.
+func (e *Engine) sessionAsyncSendErrorWithEvidence(_ string, seq uint64, message string, scope [16]byte) {
+	observedAt := e.clock.Now()
+	e.verifier.ObserveAttemptErrorWithEvidenceAt(message, seq, observedAt, AttemptLinkResultEvidence{Kind: "transport_error", ConnectFingerprint: scope})
+	e.enqueueSessionCompletion(engineCompletion{clientSeq: seq, clientMsgNo: message, observedAt: observedAt})
 }

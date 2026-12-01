@@ -131,8 +131,12 @@ type MetaCreateSlotCounters struct {
 
 // MetricsSnapshot contains only the low-cardinality families needed by lifecycle observation.
 type MetricsSnapshot struct {
-	GoGoroutines     float64
-	GoHeapAllocBytes float64
+	// StorageMemory preserves optional existing gauges in channel_log/meta/raft order.
+	// Unknown fields remain distinct from observed zero and never affect required metrics.
+	StorageMemory     [3]StorageMemoryMetrics `json:"storage_memory"`
+	storageMemorySeen [2]uint8
+	GoGoroutines      float64
+	GoHeapAllocBytes  float64
 	// GoSchedLatencySumSeconds and GoSchedLatencyCount are the cumulative
 	// go_sched_latencies_seconds endpoints. Their between-scrape delta mean
 	// separates goroutine run-queue delay from application-level stalls.
@@ -306,11 +310,15 @@ func (c *Client) DebugCluster(ctx context.Context) (DebugCluster, error) {
 
 // Metrics scrapes a bounded allowlist of Prometheus product and Go/process metrics.
 func (c *Client) Metrics(ctx context.Context) (MetricsSnapshot, error) {
-	encoded, err := c.getObservationBytes(ctx, "/metrics", maxObservationMetricsResponseBytes, "observation metrics response exceeds byte limit")
+	encoded, class, err := c.getObservationBytesClassified(ctx, "/metrics", maxObservationMetricsResponseBytes, "observation metrics response exceeds byte limit")
 	if err != nil {
-		return MetricsSnapshot{}, err
+		return MetricsSnapshot{}, &metricsError{class: class, cause: err}
 	}
-	return parseObservationMetrics(encoded)
+	snapshot, err := parseObservationMetrics(encoded)
+	if err != nil {
+		return MetricsSnapshot{}, &metricsError{class: metricsFailureParse, cause: err}
+	}
+	return snapshot, nil
 }
 
 // ForceGC uses the stdlib pprof heap gc=1 trigger and discards its bounded profile response.
@@ -734,23 +742,33 @@ func (c *Client) getObservationJSON(ctx context.Context, path string, out any, l
 }
 
 func (c *Client) getObservationBytes(ctx context.Context, path string, limit int64, limitError string) ([]byte, error) {
+	encoded, _, err := c.getObservationBytesClassified(ctx, path, limit, limitError)
+	return encoded, err
+}
+
+// getObservationBytesClassified preserves the existing acquisition decisions;
+// its additional output contains only closed failure classes, never responses.
+func (c *Client) getObservationBytesClassified(ctx context.Context, path string, limit int64, limitError string) ([]byte, metricsFailureClass, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, metricsContextFailure(err), err
 	}
 	addrs := c.addrs()
 	if len(addrs) == 0 {
-		return nil, errors.New("no target api addresses configured")
+		return nil, metricsFailureConfiguration, errors.New("no target api addresses configured")
 	}
 	var failures int
+	var classes metricsFailureSet
 	for _, addr := range addrs {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			if failures == 0 {
-				return nil, ctxErr
+				return nil, metricsContextFailure(ctxErr), ctxErr
 			}
+			classes.add(metricsContextFailure(ctxErr))
 			break
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, joinURL(addr, path), nil)
 		if err != nil {
+			classes.add(metricsFailureConfiguration)
 			failures++
 			continue
 		}
@@ -759,9 +777,14 @@ func (c *Client) getObservationBytes(ctx context.Context, path string, limit int
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) && failures == 0 {
-				return nil, ctxErr
+			class := metricsFailureTransport
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+				class = metricsContextFailure(ctxErr)
+				if failures == 0 {
+					return nil, class, ctxErr
+				}
 			}
+			classes.add(class)
 			failures++
 			continue
 		}
@@ -770,32 +793,38 @@ func (c *Client) getObservationBytes(ctx context.Context, path string, limit int
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 			_ = resp.Body.Close()
 			if status == http.StatusUnauthorized || status == http.StatusForbidden {
-				return nil, fmt.Errorf("GET %s returned status %d", observationPath(path), status)
+				return nil, metricsFailureAuth, fmt.Errorf("GET %s returned status %d", observationPath(path), status)
 			}
+			classes.add(metricsFailureHTTPStatus)
 			failures++
 			continue
 		}
 		if resp.ContentLength > limit {
 			_ = resp.Body.Close()
-			return nil, errors.New(limitError)
+			return nil, metricsFailureResponseLimit, errors.New(limitError)
 		}
 		encoded, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			// Preserve causal cancellation during body reads so a normal observer
 			// stop cannot become missing evidence. Independent read failures stay failures.
-			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(readErr, ctxErr) && failures == 0 {
-				return nil, ctxErr
+			class := metricsFailureBodyRead
+			if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(readErr, ctxErr) {
+				class = metricsContextFailure(ctxErr)
+				if failures == 0 {
+					return nil, class, ctxErr
+				}
 			}
+			classes.add(class)
 			failures++
 			continue
 		}
 		if int64(len(encoded)) > limit {
-			return nil, errors.New(limitError)
+			return nil, metricsFailureResponseLimit, errors.New(limitError)
 		}
-		return encoded, nil
+		return encoded, metricsFailureNone, nil
 	}
-	return nil, fmt.Errorf("GET %s failed on %d target addresses", observationPath(path), failures)
+	return nil, classes.class(), fmt.Errorf("GET %s failed on %d target addresses", observationPath(path), failures)
 }
 
 func observationPath(path string) string {
@@ -1136,7 +1165,7 @@ func parseObservationMetrics(encoded []byte) (MetricsSnapshot, error) {
 	for scanner.Scan() {
 		lines++
 		if lines > maxObservationMetricLines {
-			return MetricsSnapshot{}, errors.New("observation metrics line limit exceeded")
+			return MetricsSnapshot{}, newMetricsParseError("line_limit")
 		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -1144,9 +1173,12 @@ func parseObservationMetrics(encoded []byte) (MetricsSnapshot, error) {
 		}
 		series++
 		if series > maxObservationMetricSeries {
-			return MetricsSnapshot{}, errors.New("observation metrics series cardinality limit exceeded")
+			return MetricsSnapshot{}, newMetricsParseError("series_limit")
 		}
 		name := observationMetricName(line)
+		if snapshot.observeStorageMemoryMetric(name, line) {
+			continue
+		}
 		kind := observationMetricKind(name)
 		if kind == 0 {
 			continue
@@ -1161,17 +1193,17 @@ func parseObservationMetrics(encoded []byte) (MetricsSnapshot, error) {
 		}
 		value, err := strconv.ParseFloat(valueText, 64)
 		if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-			return MetricsSnapshot{}, errors.New("observation metrics contains invalid value")
+			return MetricsSnapshot{}, newMetricsParseError("invalid_value")
 		}
 		if err := snapshot.addMetric(kind, labels, value, valueText); err != nil {
 			return MetricsSnapshot{}, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return MetricsSnapshot{}, errors.New("observation metrics line limit exceeded")
+		return MetricsSnapshot{}, newMetricsParseError("line_limit")
 	}
 	if snapshot.present&metricMetaCreated != 0 && len(snapshot.MetaCreatedTotal) != 3 {
-		return MetricsSnapshot{}, errors.New("observation metrics contains incomplete metadata-create results")
+		return MetricsSnapshot{}, newMetricsParseError("incomplete_metadata_results")
 	}
 	if err := snapshot.finalizeQueueUtilization(); err != nil {
 		return MetricsSnapshot{}, err
@@ -1193,7 +1225,7 @@ func splitObservationMetricSample(line string) (token, value string, err error) 
 	if open < 0 {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
-			return "", "", errors.New("observation metrics contains invalid sample")
+			return "", "", newMetricsParseError("invalid_sample")
 		}
 		return fields[0], fields[1], nil
 	}
@@ -1213,11 +1245,11 @@ func splitObservationMetricSample(line string) (token, value string, err error) 
 		}
 	}
 	if closeIndex < 0 || quoted {
-		return "", "", errors.New("observation metrics contains invalid labels")
+		return "", "", newMetricsParseError("invalid_labels")
 	}
 	fields := strings.Fields(line[closeIndex+1:])
 	if len(fields) != 1 {
-		return "", "", errors.New("observation metrics contains invalid sample")
+		return "", "", newMetricsParseError("invalid_sample")
 	}
 	return line[:closeIndex+1], fields[0], nil
 }
@@ -1297,20 +1329,20 @@ func (s *MetricsSnapshot) addMetric(kind uint16, labels map[string]string, value
 		destination = &s.ActivationRejectedTotal
 	case metricMetaCreated:
 		if len(labels) != 2 {
-			return errors.New("observation metrics contains invalid metadata-create labels")
+			return newMetricsParseError("invalid_metadata_labels")
 		}
 		slotText, hasSlot := labels["slot_id"]
 		result := labels["result"]
 		if !hasSlot || result == "" {
-			return errors.New("observation metrics contains invalid metadata-create labels")
+			return newMetricsParseError("invalid_metadata_labels")
 		}
 		slotID, err := strconv.ParseUint(slotText, 10, 8)
 		if err != nil || slotID == 0 || slotID > MetaCreateLogicalSlots || slotText != strconv.FormatUint(slotID, 10) {
-			return errors.New("observation metrics contains invalid metadata-create Slot")
+			return newMetricsParseError("invalid_metadata_slot")
 		}
 		counter, ok := exactObservationMetricCounter(valueText)
 		if !ok {
-			return errors.New("observation metrics contains invalid metadata-create counter")
+			return newMetricsParseError("invalid_metadata_counter")
 		}
 		index := slotID - 1
 		var bit uint8
@@ -1323,10 +1355,10 @@ func (s *MetricsSnapshot) addMetric(kind uint16, labels map[string]string, value
 		case "error":
 			bit, slotDestination = 0b100, &s.MetaCreatedBySlot[index].Errors
 		default:
-			return errors.New("observation metrics contains invalid metadata-create result")
+			return newMetricsParseError("invalid_metadata_result")
 		}
 		if s.metaCreatedPresent[index]&bit != 0 {
-			return errors.New("observation metrics contains duplicate metadata-create Slot result")
+			return newMetricsParseError("duplicate_metadata_slot_result")
 		}
 		s.metaCreatedPresent[index] |= bit
 		*slotDestination = counter
@@ -1335,15 +1367,15 @@ func (s *MetricsSnapshot) addMetric(kind uint16, labels map[string]string, value
 		}
 		current := s.MetaCreatedTotal[result]
 		if current > float64(uint64(1)<<53)-float64(counter) {
-			return errors.New("observation metrics aggregate overflow")
+			return newMetricsParseError("aggregate_overflow")
 		}
 		s.MetaCreatedTotal[result] = current + float64(counter)
 		return nil
 	default:
-		return errors.New("observation metrics contains unsupported family")
+		return newMetricsParseError("unsupported_family")
 	}
 	if *destination > math.MaxFloat64-value {
-		return errors.New("observation metrics aggregate overflow")
+		return newMetricsParseError("aggregate_overflow")
 	}
 	*destination += value
 	return nil
@@ -1352,7 +1384,7 @@ func (s *MetricsSnapshot) addMetric(kind uint16, labels map[string]string, value
 func (s *MetricsSnapshot) addQueueSeries(kind uint16, labels map[string]string, value float64) error {
 	encoded, err := json.Marshal(labels)
 	if err != nil || len(encoded) == 0 {
-		return errors.New("observation metrics contains invalid queue labels")
+		return newMetricsParseError("invalid_queue_labels")
 	}
 	key := string(encoded)
 	var values *map[string]float64
@@ -1366,13 +1398,13 @@ func (s *MetricsSnapshot) addQueueSeries(kind uint16, labels map[string]string, 
 	case metricChannelWorkerQueueCapacity:
 		values = &s.channelQueueCapacityBySeries
 	default:
-		return errors.New("observation metrics contains invalid queue family")
+		return newMetricsParseError("invalid_queue_family")
 	}
 	if *values == nil {
 		*values = make(map[string]float64)
 	}
 	if _, exists := (*values)[key]; exists || len(*values) >= maxObservationQueueSeries {
-		return errors.New("observation metrics contains duplicate or excessive queue series")
+		return newMetricsParseError("duplicate_or_excess_queue_series")
 	}
 	(*values)[key] = value
 	return nil
@@ -1381,13 +1413,13 @@ func (s *MetricsSnapshot) addQueueSeries(kind uint16, labels map[string]string, 
 func (s *MetricsSnapshot) finalizeQueueUtilization() error {
 	var err error
 	if s.present&(metricRuntimeQueue|metricRuntimeQueueCapacity) == metricRuntimeQueue|metricRuntimeQueueCapacity {
-		s.RuntimeQueueMaxPercent, err = maximumQueueUtilization(s.runtimeQueueDepthBySeries, s.runtimeQueueCapacityBySeries)
+		s.RuntimeQueueMaxPercent, err = maximumQueueUtilization(runtimeQueueFamily, s.runtimeQueueDepthBySeries, s.runtimeQueueCapacityBySeries)
 		if err != nil {
 			return err
 		}
 	}
 	if s.present&(metricChannelWorkerQueue|metricChannelWorkerQueueCapacity) == metricChannelWorkerQueue|metricChannelWorkerQueueCapacity {
-		s.ChannelWorkerQueueMaxPercent, err = maximumQueueUtilization(s.channelQueueDepthBySeries, s.channelQueueCapacityBySeries)
+		s.ChannelWorkerQueueMaxPercent, err = maximumQueueUtilization(channelWorkerQueueFamily, s.channelQueueDepthBySeries, s.channelQueueCapacityBySeries)
 		if err != nil {
 			return err
 		}
@@ -1397,18 +1429,34 @@ func (s *MetricsSnapshot) finalizeQueueUtilization() error {
 	return nil
 }
 
-func maximumQueueUtilization(depths, capacities map[string]float64) (float64, error) {
+type queueUtilizationFamily uint8
+
+const (
+	runtimeQueueFamily queueUtilizationFamily = iota
+	channelWorkerQueueFamily
+)
+
+func maximumQueueUtilization(family queueUtilizationFamily, depths, capacities map[string]float64) (float64, error) {
 	if len(depths) == 0 || len(depths) != len(capacities) {
-		return 0, errors.New("observation metrics contains unpaired queue series")
+		return 0, newMetricsParseError("unpaired_queue_series")
+	}
+	missingCapacityReason := MetricsParseReason("runtime_queue_missing_capacity")
+	overCapacityReason := MetricsParseReason("runtime_queue_over_capacity")
+	if family == channelWorkerQueueFamily {
+		missingCapacityReason = "channel_queue_missing_capacity"
+		overCapacityReason = "channel_queue_over_capacity"
 	}
 	maximum := float64(0)
 	for key, depth := range depths {
 		capacity, ok := capacities[key]
-		if !ok || (capacity > 0 && depth > capacity) {
-			return 0, errors.New("observation metrics contains invalid queue utilization")
+		if !ok {
+			return 0, newMetricsParseError(missingCapacityReason)
 		}
-		// A zero item capacity marks either an inactive queue or a queue bounded
-		// only by bytes, so its item utilization has no valid denominator.
+		if capacity > 0 && depth > capacity {
+			return 0, newMetricsParseError(overCapacityReason)
+		}
+		// A zero capacity has no fixed item denominator, including inactive,
+		// bytes-only, or per-connection-deduplicated ready queues.
 		if capacity == 0 {
 			continue
 		}
@@ -1434,12 +1482,12 @@ func parseObservationMetricToken(token string) (string, map[string]string, error
 	open := strings.IndexByte(token, '{')
 	if open < 0 {
 		if strings.ContainsRune(token, '}') || token == "" {
-			return "", nil, errors.New("observation metrics contains invalid sample name")
+			return "", nil, newMetricsParseError("invalid_sample_name")
 		}
 		return token, nil, nil
 	}
 	if !strings.HasSuffix(token, "}") || open == 0 {
-		return "", nil, errors.New("observation metrics contains invalid labels")
+		return "", nil, newMetricsParseError("invalid_labels")
 	}
 	labels, err := parseObservationLabels(token[open+1 : len(token)-1])
 	if err != nil {
@@ -1454,12 +1502,12 @@ func parseObservationLabels(raw string) (map[string]string, error) {
 		raw = strings.TrimLeft(raw, " \t")
 		equals := strings.IndexByte(raw, '=')
 		if equals <= 0 || equals > 64 {
-			return nil, errors.New("observation metrics contains invalid labels")
+			return nil, newMetricsParseError("invalid_labels")
 		}
 		name := strings.TrimSpace(raw[:equals])
 		raw = raw[equals+1:]
 		if name == "" || len(raw) == 0 || raw[0] != '"' {
-			return nil, errors.New("observation metrics contains invalid labels")
+			return nil, newMetricsParseError("invalid_labels")
 		}
 		end := 1
 		escaped := false
@@ -1477,14 +1525,14 @@ func parseObservationLabels(raw string) (map[string]string, error) {
 			}
 		}
 		if end >= len(raw) {
-			return nil, errors.New("observation metrics contains invalid labels")
+			return nil, newMetricsParseError("invalid_labels")
 		}
 		value, err := strconv.Unquote(raw[:end+1])
 		if err != nil || len(value) > 1024 {
-			return nil, errors.New("observation metrics contains invalid labels")
+			return nil, newMetricsParseError("invalid_labels")
 		}
 		if _, exists := labels[name]; exists || len(labels) >= 32 {
-			return nil, errors.New("observation metrics label cardinality limit exceeded")
+			return nil, newMetricsParseError("label_cardinality_limit")
 		}
 		labels[name] = value
 		raw = strings.TrimLeft(raw[end+1:], " \t")
@@ -1492,7 +1540,7 @@ func parseObservationLabels(raw string) (map[string]string, error) {
 			break
 		}
 		if raw[0] != ',' {
-			return nil, errors.New("observation metrics contains invalid labels")
+			return nil, newMetricsParseError("invalid_labels")
 		}
 		raw = raw[1:]
 	}

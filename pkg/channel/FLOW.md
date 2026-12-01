@@ -17,59 +17,65 @@ committed progress, retention, lifecycle, and synchronous reactor facades.
 - Product permission, authority selection, subscriber fanout, and SENDACK
   orchestration stay above this package.
 - `store/channel_adapter.go` is the only Channel file allowed to import message
-  DB compatibility DTOs; other packages use Channel contracts.
-  Storage-neutral proposal and entry identities live in the leaf `pkg/quorumlog`
+  DB compatibility DTOs; other packages use Channel contracts. Storage-neutral proposal and entry identities live in the leaf `pkg/quorumlog`
   contract rather than depending on Channel or MessageDB implementations.
 - Reactor goroutines decide state transitions but never perform blocking store
   or transport I/O. Typed workers execute that work and return fenced results.
 - Recent-record caches, PullHint, batching, and benchmark controls are
-  performance or observation mechanisms, never sources of durable truth.
-  Durable-quorum commits do not duplicate payloads in the legacy pull cache;
+  performance or observation mechanisms, never sources of durable truth. Durable-quorum commits do not duplicate payloads in the legacy pull cache;
   the quorum runtime owns replication and repair.
 
 ## Main Flows
 
 1. The service reserves a Channel key and submits an append; the reactor fences
    role, epochs, optional exact durable route, write admission and capacity, while workers durably
-   append in order and local or quorum progress completes aligned futures.
+   append in order and local or quorum progress completes aligned futures. Optional first-effect observation separately times reserve, submit and future wait; the wait includes reactor/quorum completion and preserves each original owner's item outcome, never implying pure storage time.
    Borrowed payload and publication-metadata bytes are cloned at admission; an adapter-owned append
-   may explicitly transfer immutable payloads that downstream state, quorum,
-   and storage submissions share while copying record metadata.
-   With `DurableQuorumLog`, leader activation first installs a recovered
-   authority frontier and current-term barrier, then each caller append is one
-   immutable exact quorum proposal rather than a transient worker batch.
+   may explicitly transfer immutable payloads that downstream state, quorum, and storage submissions share while copying record metadata.
+   With `DurableQuorumLog`, leader activation first installs a recovered authority frontier (fenced by a current-term barrier before Controller activation, by a durable authority promise on the probe quorum after it, consuming no log index), then each caller append is one
+   immutable exact quorum proposal rather than a transient worker batch. Optional sampled storage ownership follows each mutation and both batch/fallback Adapters; filtering never shifts owners. Exact DB preparation chooses request membership. A capped local cohort sidecar does not enter peer frames or change quorum/durability; partial or dropped observation remains unknown.
 2. Followers pull continuous records, apply and return ACK progress, and use a
-   bounded checkpoint path; idle leaders and caught-up followers coordinate
-   checkpointed stop before either runtime can be evicted.
+   bounded checkpoint path; idle leaders and caught-up followers coordinate checkpointed stop before either runtime can be evicted.
    In durable-log mode, authority installation seeds non-voting learner catch-up
    from the quorum-proved frontier; fixed repair workers retain one-page progress.
-   Tail growth preserves that cursor; new gap/authority fence it. Unavailable prefixes resume only after a bounded peer probe matches the local exact tail identity under an unchanged frontier.
+   Tail growth preserves that cursor; new gap/authority fence it. Promise-mode repair ownership follows the explicit writer, even when the recovered tail belongs to an older authority. Unavailable prefixes resume only after a bounded peer probe matches the local exact tail identity under an unchanged frontier.
 3. Committed reads expose only HW-covered records above the logical retention
    floor. Runtime probes distinguish a loaded Leader from completed quorum
    recovery, including when a durable write fence permits only reads. Optional
    physical trim runs later when all local and replica safety
-   watermarks cover that boundary.
+   watermarks cover that boundary; durable-quorum ISR coverage comes from per-voter durable proofs (`DurableProgressReader`).
 
 ## Invariants and Failure Semantics
 
 - Channel epoch, leader epoch, leader ID, write fence, generation, and worker op
   identity fence every relevant transition and completion.
 - Durable quorum success requires local durability plus a distinct-voter quorum.
-  Exact manifests and closed durable/already-durable/absent/conflict/unknown outcomes make ambiguous commits safely retryable after cancellation or restart; caller cancellation cannot revoke admitted durability. A definitive local conflict reaches durable command lookup without waiting for missing peers or retaining an impossible local pending proposal. A valid newer durable authority invalidates a resumed former leader and returns stale metadata; same-authority, missing, or malformed evidence remains a conflict.
-- The node-owned replication runtime bounds local mutation batches, per-target
-  exchange, recovery probes, and follower repair without per-Channel goroutines.
+  Exact manifests and closed durable/already-durable/absent/conflict/unknown outcomes preserve retries after cancellation or restart. Cancellation cannot revoke admitted durability. The retry cache keeps verified committed manifests and reconstructs original receipts under the installed authority. Pending rounds keep their records until resolved. Definitive local conflict reaches durable lookup without waiting for peers or retaining impossible pending work. Valid newer durable authority fences a resumed former leader; same-authority, missing or malformed proof keeps the conflict.
+- The node-owned replication runtime bounds local mutation batches, per-target exchange, recovery probes, and follower repair without per-Channel goroutines.
   On-demand committed replica refresh replays the installed sequencer's tail through existing repair workers, including under an unchanged write fence. Exact authority is required; caller HW and scheduling supply no durability receipt.
-  Peer owners are scheduled only for executable queue items, preserving the first exchange kind and per-Channel ordering barriers. Releasing in-flight ownership wakes blocked classes; blocked-only queues do not reschedule empty owners.
+  Peer I/O owners preserve first-kind, batching and per-Channel flight barriers; blocked-only queues do not reschedule empty owners.
+  Entire normalized batches publish terminal envelopes before releasing I/O fences. Independent fixed callback workers share the old
+  item/byte budget through actual callback return; they do not consume target I/O flight. Each task executes one per-Channel FIFO head,
+  then requeues its tail behind globally ready cold keys. Rejected execution retains the exact envelope for supervised retry.
+  Per-item transfer and retirement clear batch/FIFO references, including panic unwinding; held siblings cannot retain released bodies. Releasing a quiesced sequencer retires exact repair authority after admitted peer callbacks and follower repairs finish. Per-Channel peer ownership shares the item bound; idle retired identities are removed. Retirement is ordered with reinstall, including the same authority ID.
+  Runtime Close callers join one background cleanup owner. An expired waiter returns stop-incomplete without closing executors or
+  discarding accepted debt; cleanup retries while admission is sealed, joins callbacks, then closes pools and publishes its final result.
   Install preserves every observed suffix, proves compatible voter tails on one
   exact hash chain, and copies at most one bounded page before yielding for a fresh proof. Probe rounds
   consume arrived evidence plus the local result, then use a quorum without waiting
   for outstanding voters; convergence rechecks require all previously observed
   tails, while ordinary identity pages retain stable quorum supporters. A fresh
   quorum-identical prefix proof precedes append-only local repair; authority
-  recovery completes only after the deterministic current-term barrier. Non-ISR learners receive quorum-proven exact proposals through the
+  recovery completes only after the deterministic current-term barrier, or, once promises are active, after a promise quorum; appends and repairs then carry the writer authority and committed refresh may replay an older-authority tail. Non-ISR learners receive quorum-proven exact proposals through the
   bounded repair workers without contributing votes; page progress survives
   retry deadlines. Recovery can complete under a transfer write fence for new-leader
   verification; business Commit stays blocked until the fence is cleared.
+  Already-batched promises may share synchronous persistence; duplicate order, aligned failures, fallback and durability-before-read remain intact, with no new wait or workers.
+  Incomplete or unavailable quorum proofs retain public `ErrNotReady` identity
+  at Install, including across read RPCs. Local probe storage errors retain their
+  original cause; invalid proofs and configurations do not become pending recovery.
+  Barriers remain not ready only if locally durable and every missing voter has
+  a bounded NeedFrom receipt; other failures stay closed, with no added repair.
 - LEO and HW are monotonic, HW never exceeds LEO, and committed reads expose
   only positive sequences covered by local HW and the logical retention floor.
    Committed-read results own their payload bytes beyond store-handle closure,
@@ -122,16 +128,15 @@ committed progress, retention, lifecycle, and synchronous reactor facades.
   Retained receipt reads use recovered reactor authority and captured-HW checkpoint workers with lifecycle/cancellation fences; the optional store pins original-or-trim proof, while fresh Slot authority remains above this facade.
 - Unloaded state is absence from the reactor map. Cold PullHint activation must
   resolve authoritative metadata and prove local replica membership before
-  opening storage.
+  opening storage. Observational probes report absence and installed native authority without loading or recovering runtimes.
 - Mailboxes, Channel count, append/worker queues, batching, recovery probes,
-  maintenance turns, and result payloads are bounded.
+  maintenance turns, and result payloads are bounded. Retry receipt maps grow on demand; the configured command limit still bounds eviction, and durable lookup remains authoritative after eviction.
 - Write fencing rejects new append admission without discarding already
   accepted work. Lifecycle eviction requires no pending work and current
   fenced checkpoint/replica evidence.
 - Message version and update time are transient read overlays only. Immutable stored/replicated message encodings do not include edit state; raw log/backup reads remain original records.
 
 Protected original proposals first fund all voters and learners through the existing bounded peer owner. Exact manifest/nonce storage prepare/cancel receipts never vote for durability. Only successful complete funding enters original dispatch; failure cancels exact funding under a separate bounded context and grants a fresh non-submission capability. Explicit recovery barriers use native format 7; business SyncOnce flags alone grant no maintenance exemption.
-
 ## Read First
 - [Public contracts](channel.go)
 - [Core types](types.go)

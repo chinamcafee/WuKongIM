@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"errors"
+	"runtime/trace"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ type SessionClient interface {
 	// report transient local pressure with client.ErrSendQueueFull.
 	TrySend(context.Context, *frame.SendPacket) error
 	Ping(context.Context) error
+	// AckRecv is bounded by the context deadline or the client's operation timeout.
 	AckRecv(context.Context, *frame.RecvackPacket) error
 	Close() error
 	// QueueSnapshot must stop waiting when its context is canceled.
@@ -59,9 +61,11 @@ type sessionFrameObserver interface {
 
 // SessionFrameTiming carries identity-free, process-local SEND boundaries.
 type SessionFrameTiming struct {
-	PendingStartedAt time.Time
-	WriteStartedAt   time.Time
-	ObservedAt       time.Time
+	// ConnectFingerprint belongs to the original SDK publication session.
+	ConnectFingerprint [16]byte
+	PendingStartedAt   time.Time
+	WriteStartedAt     time.Time
+	ObservedAt         time.Time
 }
 
 type sessionFrameTimingObserver interface {
@@ -103,9 +107,10 @@ func (a *WKProtoSessionAdapter) ReadFrameObserved(ctx context.Context) (frame.Fr
 func (a *WKProtoSessionAdapter) ReadFrameTiming(ctx context.Context) (frame.Frame, SessionFrameTiming, error) {
 	packet, timing, err := a.client.ReadFrameTiming(ctx)
 	return packet, SessionFrameTiming{
-		PendingStartedAt: timing.PendingStartedAt,
-		WriteStartedAt:   timing.WriteStartedAt,
-		ObservedAt:       timing.ObservedAt,
+		PendingStartedAt:   timing.PendingStartedAt,
+		WriteStartedAt:     timing.WriteStartedAt,
+		ObservedAt:         timing.ObservedAt,
+		ConnectFingerprint: timing.ConnectFingerprint,
 	}, err
 }
 
@@ -278,6 +283,8 @@ type SessionCounts struct {
 }
 
 type onlineSession struct {
+	// connectFingerprint is immutable evidence captured only after login accepts.
+	connectFingerprint    [16]byte
 	snapshot              SessionSnapshot
 	client                SessionClient
 	cancel                context.CancelFunc
@@ -287,6 +294,8 @@ type onlineSession struct {
 	groupPosition         int
 	canaryAnchor          bool
 	relationshipsObserved bool
+	// recvAckActive is published before the drain checks the retirement fence.
+	recvAckActive atomic.Bool
 	// closeInitiator is guarded by SessionPool.mu and claimed exactly once.
 	closeInitiator sessionCloseReason
 }
@@ -308,12 +317,17 @@ type SessionPool struct {
 	heartbeatTimeout  time.Duration
 	heartbeatSleep    func(context.Context, time.Duration) error
 	onSendack         func(string, *frame.SendackPacket, error)
-	onAsyncSendError  func(string, uint64, string)
+	// onAsyncSendErrorEvidence preserves the original Engine error-clock boundary.
+	onAsyncSendErrorEvidence func(string, uint64, string, [16]byte)
+	onAsyncSendError         func(string, uint64, string)
 
 	mu                 sync.RWMutex
 	online             map[string]*onlineSession
 	onlineByIndex      map[uint64]*onlineSession
 	onlineGroupMembers [][]*onlineSession
+	// expiryDeadline is an immutable conservative lower bound published under
+	// mu. Removal may leave an earlier bound; nil means unknown and must scan.
+	expiryDeadline atomic.Pointer[sessionExpiryDeadline]
 	// canaryAnchors is the exact number of non-expiring owner-local sessions
 	// retained for the unique very-large correctness canary.
 	canaryAnchors int
@@ -360,6 +374,8 @@ type SessionPool struct {
 	cleanupQueue   chan *onlineSession
 	cleanupDone    chan struct{}
 	cleanupPending int
+	// plannedExpiryPaused belongs to the cleanup lifecycle under cleanupMu.
+	plannedExpiryPaused bool
 }
 
 // NewSessionPool validates all lifecycle seams before any client is created.
@@ -374,7 +390,7 @@ func NewSessionPool(config SessionPoolConfig) (*SessionPool, error) {
 	if config.Identity == nil || config.Schedule.identity != config.Identity || config.Catalog.identity != config.Identity || config.Factory == nil ||
 		config.Syncer == nil || config.Verifier == nil || config.Clock == nil || config.DeviceID == "" ||
 		config.StartingCapacity <= 0 || config.StartingCapacity > maxVerifierCapacity ||
-		config.SyncLatency.P99 <= 0 || config.SyncLatency.P999 < config.SyncLatency.P99 || config.SingleAnomaly < config.SyncLatency.P999 ||
+		validateHotLatencyLimit("sync_latency", config.SyncLatency) != nil || config.SyncLatency.P999 <= 0 || config.SingleAnomaly < config.SyncLatency.P999 ||
 		config.HeartbeatInterval <= 0 {
 		return nil, errSessionConfig
 	}
@@ -397,9 +413,7 @@ func NewSessionPool(config SessionPoolConfig) (*SessionPool, error) {
 		syncLatency:               newWorkerHistogramSnapshot(),
 		sendPendingToWriteLatency: newWorkerHistogramSnapshot(),
 		sendWriteToAckLatency:     newWorkerHistogramSnapshot(),
-		syncThresholds: LatencyThresholdCounters{
-			P99Limit: config.SyncLatency.P99, P999Limit: config.SyncLatency.P999,
-		},
+		syncThresholds:            latencyThresholdCounters(config.SyncLatency),
 	}, nil
 }
 
@@ -499,6 +513,11 @@ func (p *SessionPool) loginReserved(ctx, drainParent context.Context, login Sess
 		snapshot: snapshot, client: client, cancel: cancel, done: make(chan struct{}), heartbeatDone: make(chan struct{}),
 		groupIndex: -1, groupPosition: -1, relationshipsObserved: !login.NewIdentity,
 	}
+	if p.verifier.attemptLinkEnabled() {
+		if provider, ok := client.(interface{ ConnectFingerprint() [16]byte }); ok {
+			session.connectFingerprint = provider.ConnectFingerprint()
+		}
+	}
 	canaryAnchorCandidate := false
 	if group, memberOrdinal, member, groupErr := p.catalog.GroupForMemberIndex(login.UserIndex); groupErr != nil {
 		cancel()
@@ -532,6 +551,7 @@ func (p *SessionPool) loginReserved(ctx, drainParent context.Context, login Sess
 		session.groupPosition = len(members)
 		p.onlineGroupMembers[session.groupIndex] = append(members, session)
 	}
+	p.noteSessionExpiryLocked(session)
 	p.mu.Unlock()
 	go p.drain(drainCtx, session)
 	go p.heartbeat(drainCtx, session)
@@ -597,6 +617,12 @@ func (p *SessionPool) recordLoginSyncEvidence(err error) {
 		event.Stage, event.Code = EvidenceStageSessionFactory, FailureCodeSessionFactoryFailed
 	case LoginSyncStageConnect:
 		event.Stage, event.Code = EvidenceStageConnect, FailureCodeSessionConnectFailed
+		var operation *loginSyncOperationError
+		if errors.As(err, &operation) && operation.connect.code != 0 {
+			event.Code = operation.connect.code
+			event.Value = operation.connect.value
+			event.Fingerprint = operation.connect.fingerprint
+		}
 	case LoginSyncStageSync:
 		event.Stage = EvidenceStageSync
 		var validation *ConversationSyncValidationError
@@ -748,15 +774,34 @@ func (p *SessionPool) markRelationshipsObserved(userIndex uint64) bool {
 	return true
 }
 
-// TrySend performs non-waiting local admission through the owned connection.
+// TrySend does not wait for transport capacity; the pool lookup still takes
+// its ordinary state lock. Optional static trace regions separate that wait
+// from the owned client's admission without recording session identities.
 func (p *SessionPool) TrySend(ctx context.Context, uid string, packet *frame.SendPacket) error {
+	var region *trace.Region
+	traceCtx := ctx
+	if trace.IsEnabled() {
+		if traceCtx == nil {
+			traceCtx = context.Background()
+		}
+		region = trace.StartRegion(traceCtx, "wkbench.session_send.pool_lookup")
+	}
 	p.mu.RLock()
 	session := p.online[uid]
 	p.mu.RUnlock()
+	if region != nil {
+		region.End()
+	}
 	if session == nil {
 		return errSessionOffline
 	}
+	if region != nil {
+		region = trace.StartRegion(traceCtx, "wkbench.session_send.client_try_send")
+	}
 	err := session.client.TrySend(ctx, packet)
+	if region != nil {
+		region.End()
+	}
 	if errors.Is(err, wkclient.ErrSendQueueFull) {
 		recordSaturatingAtomic(&p.transportAdmissionRejected)
 	}
@@ -802,6 +847,7 @@ func (p *SessionPool) startExpiryCleanup(capacity int) error {
 	}
 	p.ownershipCapacity = capacity
 	p.mu.Unlock()
+	p.plannedExpiryPaused = false
 	p.cleanupQueue = make(chan *onlineSession, capacity)
 	p.cleanupDone = make(chan struct{})
 	go p.runExpiryCleanup(p.cleanupQueue, p.cleanupDone)
@@ -830,6 +876,14 @@ func (p *SessionPool) stopExpiryCleanup() {
 	p.cleanupMu.Unlock()
 }
 
+// pausePlannedExpiry serializes with detachment; already detached sessions
+// keep their cleanup ownership, and transport failures still close sessions.
+func (p *SessionPool) pausePlannedExpiry() {
+	p.cleanupMu.Lock()
+	defer p.cleanupMu.Unlock()
+	p.plannedExpiryPaused = true
+}
+
 // expireAsync atomically reserves bounded cleanup ownership before detaching
 // every due session. The generation ownership invariant makes queue exhaustion
 // unreachable; violating it is a terminal configuration error, never a reason
@@ -842,6 +896,9 @@ func (p *SessionPool) expireAsync(now time.Time) (int, error) {
 	defer p.cleanupMu.Unlock()
 	if p.cleanupQueue == nil || p.cleanupPending > cap(p.cleanupQueue) {
 		return 0, errSessionConfig
+	}
+	if p.plannedExpiryPaused || p.sessionExpiryNotDue(now) {
+		return 0, nil
 	}
 	sessions, ok := p.detachExpiredWithin(now, cap(p.cleanupQueue)-p.cleanupPending)
 	if !ok {
@@ -982,9 +1039,20 @@ func (p *SessionPool) runExpiryCleanup(queue <-chan *onlineSession, done chan<- 
 func (p *SessionPool) detachExpiredWithin(now time.Time, capacity int) ([]*onlineSession, bool) {
 	p.mu.Lock()
 	due := make([]string, 0)
+	var next time.Time
+	haveNext := false
 	for uid, session := range p.online {
-		if !session.canaryAnchor && !session.snapshot.Deadline.After(now) && p.sendLeases[uid] == 0 && p.correlationLeaseCounts[uid] == 0 {
+		if session.canaryAnchor {
+			continue
+		}
+		if !session.snapshot.Deadline.After(now) && p.sendLeases[uid] == 0 && p.correlationLeaseCounts[uid] == 0 {
 			due = append(due, uid)
+			continue
+		}
+		// A leased overdue session remains a due hint. It must not move the
+		// next check past its release or hide another eligible due session.
+		if !haveNext || session.snapshot.Deadline.Before(next) {
+			next, haveNext = session.snapshot.Deadline, true
 		}
 	}
 	if len(due) > capacity {
@@ -1000,6 +1068,7 @@ func (p *SessionPool) detachExpiredWithin(now time.Time, capacity int) ([]*onlin
 		p.claimCloseReasonLocked(session, sessionCloseReasonExpired)
 		sessions = append(sessions, session)
 	}
+	p.publishSessionExpiryLocked(next, haveNext)
 	p.mu.Unlock()
 	for _, session := range sessions {
 		session.cancel()
@@ -1037,8 +1106,8 @@ func (p *SessionPool) dueSessionUIDs(now time.Time) []string {
 	return due
 }
 
-// Logout removes online admission, cancels and closes the socket, joins its
-// ordered drain and heartbeat, and only then releases recipient monotonic state.
+// Logout removes online admission, settles an admitted RECVACK before closing
+// the socket, and joins the drain and heartbeat before releasing recipient state.
 func (p *SessionPool) Logout(uid string) error {
 	return p.logout(uid, sessionCloseReasonExplicitLogout)
 }
@@ -1091,6 +1160,11 @@ func (p *SessionPool) finishDetachedSession(session *onlineSession) error {
 // finishDetachedTransport joins transport-owned work and releases verifier
 // state while the caller retains the session's closing tombstone.
 func (p *SessionPool) finishDetachedTransport(session *onlineSession) error {
+	// Detach has already canceled new RECV admission. A drain with an active
+	// RECVACK stops after that write; otherwise Close can unblock an idle read.
+	if session.recvAckActive.Load() {
+		<-session.done
+	}
 	closeErr := session.client.Close()
 	if closeErr != nil {
 		p.recordTransportCloseFailure()
@@ -1148,6 +1222,21 @@ func (p *SessionPool) SnapshotContext(ctx context.Context) (SessionPoolSnapshot,
 	if err := ctx.Err(); err != nil {
 		return SessionPoolSnapshot{}, err
 	}
+	return p.observeSnapshotQueues(ctx, p.captureSnapshot())
+}
+
+// sessionSnapshotCapture owns a bounded client set for one live observation.
+// Its scalar values are captured before external queue getters can block.
+type sessionSnapshotCapture struct {
+	snapshot SessionPoolSnapshot
+	clients  []SessionClient
+}
+
+// captureSnapshot performs no external client calls while copying pool state.
+func (p *SessionPool) captureSnapshot() sessionSnapshotCapture {
+	if p == nil {
+		return sessionSnapshotCapture{}
+	}
 	p.mu.RLock()
 	snapshot := SessionPoolSnapshot{
 		Online: len(p.online), Starting: len(p.starting), Closing: len(p.closing), ReadErrors: p.readErrors, VerificationErrors: p.verificationErrors,
@@ -1168,7 +1257,17 @@ func (p *SessionPool) SnapshotContext(ctx context.Context) (SessionPoolSnapshot,
 		clients = append(clients, session.client)
 	}
 	p.mu.RUnlock()
-	for _, client := range clients {
+	return sessionSnapshotCapture{snapshot: snapshot, clients: clients}
+}
+
+// observeSnapshotQueues joins every required getter; errors never become zeros.
+func (p *SessionPool) observeSnapshotQueues(ctx context.Context, capture sessionSnapshotCapture) (SessionPoolSnapshot, error) {
+	defer clear(capture.clients)
+	snapshot := capture.snapshot
+	for _, client := range capture.clients {
+		if err := ctx.Err(); err != nil {
+			return SessionPoolSnapshot{}, err
+		}
 		queue, err := client.QueueSnapshot(ctx)
 		if err != nil {
 			return SessionPoolSnapshot{}, err
@@ -1177,7 +1276,12 @@ func (p *SessionPool) SnapshotContext(ctx context.Context) (SessionPoolSnapshot,
 		snapshot.QueueCapacity += queue.Capacity
 		snapshot.TransportInflight += queue.Inflight
 	}
-	snapshot.TransportAdmissionRejected = p.transportAdmissionRejected.Load()
+	if err := ctx.Err(); err != nil {
+		return SessionPoolSnapshot{}, err
+	}
+	if p != nil {
+		snapshot.TransportAdmissionRejected = p.transportAdmissionRejected.Load()
+	}
 	return snapshot, nil
 }
 
@@ -1217,6 +1321,7 @@ func (p *SessionPool) resetRuntime() error {
 		return errSessionOnline
 	}
 	p.ownershipCapacity = 0
+	p.expiryDeadline.Store(nil)
 	p.readErrors = 0
 	p.verificationErrors = 0
 	p.factoryFailed = 0
@@ -1245,6 +1350,14 @@ func (p *SessionPool) resetRuntime() error {
 
 func (p *SessionPool) drain(ctx context.Context, session *onlineSession) {
 	defer close(session.done)
+	// Read cancellation fences new work. The admitted write keeps its existing
+	// deadline, or the client operation timeout when there is no deadline.
+	ackCtx := context.WithoutCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ackCtx, cancel = context.WithDeadline(ackCtx, deadline)
+		defer cancel()
+	}
 	for {
 		packet, timing, err := readSessionFrame(ctx, session.client)
 		if err != nil {
@@ -1258,6 +1371,8 @@ func (p *SessionPool) drain(ctx context.Context, session *onlineSession) {
 					_ = p.verifier.evidence.Record(EvidenceEvent{
 						Class: FailureClassHarness, Stage: EvidenceStageReceive, Code: FailureCodeSessionReadFailed,
 					})
+				} else if p.onAsyncSendErrorEvidence != nil {
+					p.onAsyncSendErrorEvidence(session.snapshot.UID, info.ClientSeq, info.ClientMsgNo, info.ConnectFingerprint)
 				} else if p.onAsyncSendError != nil {
 					p.onAsyncSendError(session.snapshot.UID, info.ClientSeq, info.ClientMsgNo)
 				}
@@ -1275,7 +1390,12 @@ func (p *SessionPool) drain(ctx context.Context, session *onlineSession) {
 				observedAt = p.clock.Now()
 			}
 			p.recordSendTiming(timing)
-			verificationErr := p.verifier.HandleSendackAt(packet, observedAt)
+			var verificationErr error
+			if p.verifier.attemptLinkEnabled() {
+				verificationErr = p.verifier.HandleSendackWithEvidenceAt(packet, observedAt, AttemptLinkResultEvidence{ConnectFingerprint: timing.ConnectFingerprint, PendingStartedAt: timing.PendingStartedAt, WriteStartedAt: timing.WriteStartedAt})
+			} else {
+				verificationErr = p.verifier.HandleSendackAt(packet, observedAt)
+			}
 			if !p.verifier.correlationOutstanding(packet.ClientMsgNo) {
 				p.releaseCorrelationLease(packet.ClientMsgNo)
 			}
@@ -1288,13 +1408,23 @@ func (p *SessionPool) drain(ctx context.Context, session *onlineSession) {
 				p.onSendack(session.snapshot.UID, packet, verificationErr)
 			}
 		case *frame.RecvPacket:
-			if err := p.verifier.HandleRecvAt(ctx, session.snapshot.UID, packet, session.client, p.clock.Now); err != nil {
+			session.recvAckActive.Store(true)
+			if ctx.Err() != nil {
+				session.recvAckActive.Store(false)
+				return
+			}
+			err := p.verifier.HandleRecvAt(ackCtx, session.snapshot.UID, packet, session.client, p.clock.Now)
+			session.recvAckActive.Store(false)
+			if err != nil {
 				p.mu.Lock()
 				p.verificationErrors++
 				p.mu.Unlock()
 			}
 			if !p.verifier.correlationOutstanding(packet.ClientMsgNo) {
 				p.releaseCorrelationLease(packet.ClientMsgNo)
+			}
+			if ctx.Err() != nil {
+				return
 			}
 		}
 	}
@@ -1606,4 +1736,26 @@ func sleepSessionHeartbeat(ctx context.Context, duration time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// ConnectFingerprint adapts the optional SDK connection evidence provider.
+func (a *WKProtoSessionAdapter) ConnectFingerprint() [16]byte {
+	if a == nil || a.client == nil {
+		return [16]byte{}
+	}
+	return a.client.ConnectFingerprint()
+}
+
+// sendConnectionFingerprint reads the retained accepted-session scope; a SEND
+// lease keeps that exact session alive through the original attempt.
+func (p *SessionPool) sendConnectionFingerprint(uid string) [16]byte {
+	if p == nil || !p.verifier.attemptLinkEnabled() {
+		return [16]byte{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if session := p.online[uid]; session != nil {
+		return session.connectFingerprint
+	}
+	return [16]byte{}
 }

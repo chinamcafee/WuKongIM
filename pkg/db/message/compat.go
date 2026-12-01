@@ -17,6 +17,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/keycodec"
 	channel "github.com/WuKongIM/WuKongIM/pkg/db/message/channelcompat"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/frame"
 	"github.com/WuKongIM/WuKongIM/pkg/quorumlog"
 	"github.com/WuKongIM/WuKongIM/pkg/wklog"
@@ -58,7 +59,8 @@ func (c AppendBatchClass) valid() bool {
 
 // CommitCoordinatorConfig keeps the legacy channel-store tuning surface.
 type CommitCoordinatorConfig struct {
-	// FlushWindow is the maximum time spent collecting adjacent commit requests.
+	// FlushWindow bounds waiting for additional commit arrivals. At expiry one
+	// bounded snapshot of already queued requests may join without further waiting.
 	FlushWindow time.Duration
 	// QueueSize bounds waiting commit requests before callers apply backpressure.
 	QueueSize int
@@ -74,8 +76,33 @@ type CommitCoordinatorConfig struct {
 	Observer CommitCoordinatorObserver
 }
 
+// NativeCommitStats is an owned, engine-neutral physical commit observation.
+// Durations can overlap or nest; they are not an additive timeline.
+type NativeCommitStats struct {
+	// Available requires non-empty native commit work to have completed successfully.
+	// Later publication or recovery-seal verification failure retains that observation.
+	Available bool
+	// TotalDuration covers native commit work and internal waits.
+	TotalDuration time.Duration
+	// SemaphoreWaitDuration covers native commit admission.
+	SemaphoreWaitDuration time.Duration
+	// WALQueueWaitDuration covers native WAL buffer admission; zero can be an available sample.
+	WALQueueWaitDuration time.Duration
+	// MemTableWriteStallDuration covers memtable pressure stalls.
+	MemTableWriteStallDuration time.Duration
+	// L0ReadAmpWriteStallDuration covers L0 read-amplification stalls.
+	L0ReadAmpWriteStallDuration time.Duration
+	// WALRotationDuration covers replacing the WAL, including old-WAL sync/close.
+	WALRotationDuration time.Duration
+	// CommitWaitDuration combines sequence publication and WAL sync completion,
+	// not pure filesystem sync or device latency.
+	CommitWaitDuration time.Duration
+}
+
 // CommitCoordinatorBatchEvent describes one physical message DB commit attempt.
 type CommitCoordinatorBatchEvent struct {
+	// CohortRef is optional local observation identity, never durable authority.
+	CohortRef *rpctrace.CommitCohortRef `json:"cohort_ref,omitempty"`
 	// Requests is the number of logical channel append requests in the commit.
 	Requests int
 	// Records is the total logical message record count in the commit.
@@ -92,6 +119,8 @@ type CommitCoordinatorBatchEvent struct {
 	PublishDuration time.Duration
 	// TotalDuration is the sum of collect, build, commit, and publish durations.
 	TotalDuration time.Duration
+	// Native carries optional physical-engine timings, separate from coordinator phases.
+	Native NativeCommitStats
 	// Err is set when build, commit, publish, or close failed the batch.
 	Err error
 }
@@ -195,6 +224,8 @@ type DurableProposal struct {
 
 // AppendBatchItem is one channel append request in a cross-channel batch.
 type AppendBatchItem struct {
+	// CommitObservation carries sampled owners only, without caller context.
+	CommitObservation rpctrace.CommitObservation `json:"-"`
 	// Store is the channel-scoped store that owns Records.
 	Store *ChannelStore
 	// Records contains messages to append to Store.
@@ -214,6 +245,15 @@ type AppendBatchItem struct {
 	ExpectedBaseOffset uint64
 	// Proposal is the immutable durable identity required by exact appends.
 	Proposal DurableProposalManifest
+	// WriterAuthority, when set, is the authority of the leader issuing this
+	// exact append. It is fenced against the replica's durable promise: a lower
+	// writer is rejected with ErrStaleAuthority, and a higher writer raises the
+	// promise atomically with the append. It binds the writer, not Proposal's
+	// own authority, so the current leader may repair old-authority entries.
+	// Nil fences the append by Proposal's own authority without ever raising
+	// the promise: a stale barrier-mode leader stays fenced after activation,
+	// and no promise is created before activation.
+	WriterAuthority *AuthorityPromise
 }
 
 // AppendBatchResult is the per-item result returned by StoreAppendBatch.
@@ -648,6 +688,7 @@ func (a commitObserverAdapter) ObserveBatch(event commit.BatchEvent) {
 		return
 	}
 	a.observer.ObserveCommitCoordinatorBatch(CommitCoordinatorBatchEvent{
+		CohortRef:       copyCommitCohortRef(event.CohortRef),
 		Requests:        event.Requests,
 		Records:         event.Records,
 		Bytes:           event.Bytes,
@@ -656,7 +697,17 @@ func (a commitObserverAdapter) ObserveBatch(event commit.BatchEvent) {
 		CommitDuration:  event.CommitDuration,
 		PublishDuration: event.PublishDuration,
 		TotalDuration:   event.TotalDuration,
-		Err:             event.Err,
+		Native: NativeCommitStats{
+			Available:                   event.Native.Available,
+			TotalDuration:               event.Native.TotalDuration,
+			SemaphoreWaitDuration:       event.Native.SemaphoreWaitDuration,
+			WALQueueWaitDuration:        event.Native.WALQueueWaitDuration,
+			MemTableWriteStallDuration:  event.Native.MemTableWriteStallDuration,
+			L0ReadAmpWriteStallDuration: event.Native.L0ReadAmpWriteStallDuration,
+			WALRotationDuration:         event.Native.WALRotationDuration,
+			CommitWaitDuration:          event.Native.CommitWaitDuration,
+		},
+		Err: event.Err,
 	})
 }
 
@@ -902,7 +953,11 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	}
 	indexesByEntry := make(map[*channelEntry][]int, len(indexes))
 	checkpointByEntry := make(map[*channelEntry]struct{}, len(indexes))
+	// Preparation ownership includes all admitted group items. Actual cohort
+	// ownership below still selects only prepared writers/dependent replays.
+	var groupObservation rpctrace.CommitObservation
 	for _, index := range indexes {
+		groupObservation = rpctrace.CombineCommitObservations(groupObservation, items[index].CommitObservation)
 		entry := items[index].Store.log.channelEntry
 		indexesByEntry[entry] = append(indexesByEntry[entry], index)
 		if items[index].Committed > 0 || items[index].Proposal.Version == quorumlog.MQTTSourceProposalManifestVersion {
@@ -919,12 +974,20 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
 	sort.Slice(checkpointEntries, func(i, j int) bool { return checkpointEntries[i].key < checkpointEntries[j].key })
-	for _, entry := range entries {
-		entry.appendMu.Lock()
+	// This wall interval includes lock retries and scheduling, not just blocking.
+	locksPhase := groupObservation.BeginStage(rpctrace.StageStoreAppendLocks, nil)
+	// Waiting for a busy Channel must not retain an unrelated earlier lock.
+	if err := lockCommitEntriesWithoutHoldAndWait(ctx, entries, checkpointEntries); err != nil {
+		locksPhase.End(rpctrace.ResultFor(err))
+		for _, index := range indexes {
+			results[index].Err = err
+			results[index].Outcome = quorumlog.AppendOutcomeDefinitelyNotWritten
+		}
+		return
 	}
-	for _, entry := range checkpointEntries {
-		entry.checkpointMu.Lock()
-	}
+	locksPhase.End(rpctrace.ResultOK)
+	preparePhase := groupObservation.BeginStage(rpctrace.StageStoreAppendPrepare, nil)
+	prepareDetail := preparePhase.StorePrepareDetail()
 	locked := make(map[*channelEntry]struct{}, len(entries))
 	lockedCheckpoints := make(map[*channelEntry]struct{}, len(checkpointEntries))
 	for _, entry := range entries {
@@ -948,6 +1011,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 	}
 	preparedRows := make([]preparedCommitRows, 0, len(entries))
 	pendingResults := make([]pendingAppendResult, 0, len(indexes))
+	var commitObservation rpctrace.CommitObservation
 	for _, entry := range entries {
 		entryIndexes := indexesByEntry[entry]
 		if err := ctxErr(ctx); err != nil {
@@ -963,7 +1027,9 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			delete(locked, entry)
 			continue
 		}
+		frontierDetail := prepareDetail.BeginFrontier()
 		physicalLEO, err := items[entryIndexes[0]].Store.log.loadLEOLocked(ctx)
+		frontierDetail.End()
 		if err != nil {
 			err = toChannelError(err)
 			for _, index := range entryIndexes {
@@ -989,15 +1055,30 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		stagedEntries := make(map[uint64]quorumlog.EntryIdentity, totalRecords)
 		var previousStaged quorumlog.EntryIdentity
 		var combined preparedCommitRows
+		var (
+			promiseLoaded  bool
+			promisePresent bool
+			promiseErr     error
+			promise        AuthorityPromise
+			stagedPromise  *AuthorityPromise
+		)
 		for _, index := range entryIndexes {
 			item := items[index]
+			if item.ExactBaseOffset && !promiseLoaded {
+				promise, promisePresent, promiseErr = entry.loadAuthorityPromiseLocked()
+				promiseLoaded = true
+			}
 			mode := AppendStrict
 			if item.ServerAllocatedMessageIDs {
 				mode = AppendServerAllocatedMessageID
 			}
 			var prepared preparedCommitRows
 			var prepareErr error
-			if item.ExactBaseOffset {
+			itemDetail := prepareDetail.BeginItemPrepare()
+			writerFence := authorityWriterFence(item, promise, promisePresent, promiseErr)
+			if writerFence != nil {
+				prepareErr = writerFence
+			} else if item.ExactBaseOffset {
 				switch {
 				case item.ExpectedBaseOffset > virtualLEO:
 					prepareErr = &exactAppendGapError{needFrom: virtualLEO + 1}
@@ -1021,6 +1102,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					prepared, prepareErr = item.Store.prepareAppendRecordsLocked(ctx, item.Records, mode)
 				}
 			}
+			itemDetail.End()
 			if prepareErr != nil {
 				results[index].Err = prepareErr
 				results[index].Outcome = appendOutcomeForPreCommitError(prepareErr)
@@ -1046,8 +1128,13 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 					results[index] = AppendBatchResult{Outcome: quorumlog.AppendOutcomeDefinitelyNotWritten, Err: err}
 					continue
 				}
+				if writer := item.WriterAuthority; writer != nil && (!promisePresent || writer.Compare(promise) > 0) {
+					raised := *writer
+					promise, promisePresent, stagedPromise = raised, true, &raised
+				}
 			}
 			pendingResults = append(pendingResults, pendingAppendResult{index: index, successOutcome: successOutcome})
+			commitObservation = rpctrace.CombineCommitObservations(commitObservation, item.CommitObservation)
 			if len(prepared.rows) > 0 {
 				virtualLEO = prepared.nextLEO
 				for _, proposal := range prepared.proposals {
@@ -1063,6 +1150,7 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 			}
 		}
 		if combined.hasWrites() {
+			combined.promise = stagedPromise
 			if _, ok := lockedCheckpoints[entry]; ok {
 				combined.checkpointLocked = true
 			}
@@ -1078,8 +1166,20 @@ func storeAppendBatchOwner(ctx context.Context, owner *Engine, items []AppendBat
 		entry.appendMu.Unlock()
 		delete(locked, entry)
 	}
+	// End before ownership/pin/MQTT preparation and Submit. This group-wide
+	// result describes preparation, not the business result of every owner.
+	if !groupObservation.Empty() {
+		prepareResult := rpctrace.ResultOK
+		for _, index := range indexes {
+			if results[index].Err != nil {
+				prepareResult = rpctrace.ResultFor(results[index].Err)
+				break
+			}
+		}
+		preparePhase.End(prepareResult)
+	}
 	if len(preparedRows) > 0 {
-		commitResult := commitPreparedRowsBatchResult(ctx, owner, preparedRows, lane)
+		commitResult := commitPreparedRowsBatchResult(ctx, owner, preparedRows, lane, commitObservation)
 		commitOutcome := appendOutcomeForCommitResult(commitResult)
 		commitErr := toChannelError(commitResult.Err)
 		for _, pending := range pendingResults {
@@ -2133,6 +2233,8 @@ type preparedCommitRows struct {
 	nextLEO          uint64
 	alreadyDurable   bool
 	dependsOnCommit  bool
+	// promise is a raised authority promise committed with these rows.
+	promise *AuthorityPromise
 }
 
 type exactAppendGapError struct {
@@ -2152,6 +2254,8 @@ type preparedCommitMutation struct {
 	proposals  []durableProposalRecord
 	entries    []quorumlog.EntryIdentity
 	nextLEO    uint64
+	// promise is a raised authority promise staged with these rows.
+	promise *AuthorityPromise
 }
 
 func (p preparedCommitRows) hasWrites() bool {
@@ -3116,7 +3220,7 @@ func commitPreparedRowsBatch(ctx context.Context, owner *Engine, prepared []prep
 	return commitPreparedRowsBatchResult(ctx, owner, prepared, lane).Err
 }
 
-func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared []preparedCommitRows, lane string) commit.SubmitResult {
+func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared []preparedCommitRows, lane string, observations ...rpctrace.CommitObservation) commit.SubmitResult {
 	if len(prepared) == 0 {
 		return commit.SubmitResult{Outcome: commit.OutcomeDefinitelyNotCommitted}
 	}
@@ -3180,13 +3284,19 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 			proposals:  item.proposals,
 			entries:    item.entries,
 			nextLEO:    item.nextLEO,
+			promise:    item.promise,
 		})
 	}
+	var commitObservation rpctrace.CommitObservation
+	for _, observation := range observations {
+		commitObservation = rpctrace.CombineCommitObservations(commitObservation, observation)
+	}
 	request := commit.Request{
-		Lane:      commit.Lane{Name: commitRowsLaneName(lane), Priority: commitRowsPriority(lane)},
-		Partition: preparedRowsPartition(prepared, lane),
-		Records:   preparedRowsRecordCount(prepared),
-		Bytes:     preparedRowsBytes(prepared),
+		CommitObservation: commitObservation,
+		Lane:              commit.Lane{Name: commitRowsLaneName(lane), Priority: commitRowsPriority(lane)},
+		Partition:         preparedRowsPartition(prepared, lane),
+		Records:           preparedRowsRecordCount(prepared),
+		Bytes:             preparedRowsBytes(prepared),
 		Build: func(batch *engine.Batch) error {
 			for i, mutation := range mutations {
 				if err := mutation.entry.stageCommitRows(batch, mutation.rows, mutation.checkpoint, mutation.point, mutation.proposals, mutation.entries, ^uint64(0)); err != nil {
@@ -3194,6 +3304,11 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 				}
 				if err := mutation.entry.stageMQTTStorageConsumption(batch, mutation.proposals); err != nil {
 					return err
+				}
+				if mutation.promise != nil {
+					if err := mutation.entry.stageAuthorityPromise(batch, *mutation.promise); err != nil {
+						return err
+					}
 				}
 				if err := stageMQTTStorageCharges(batch, mutation.entry.key, reservations[i].charges); err != nil {
 					return err
@@ -3204,6 +3319,9 @@ func commitPreparedRowsBatchResult(ctx context.Context, owner *Engine, prepared 
 		Publish: func() error {
 			for _, mutation := range mutations {
 				mutation.entry.publishCommittedRows(mutation.rows, mutation.nextLEO, mutation.proposals, mutation.entries)
+				if mutation.promise != nil {
+					mutation.entry.publishAuthorityPromiseLocked(*mutation.promise)
+				}
 			}
 			return nil
 		},
@@ -3861,4 +3979,41 @@ func (s *ChannelStore) LookupMessagesByClientMsgNo(ctx context.Context, key stri
 		out = append(out, channelMessageFromRow(row))
 	}
 	return out, nil
+}
+
+// copyCommitCohortRef detaches optional observation metadata from its producer.
+func copyCommitCohortRef(ref *rpctrace.CommitCohortRef) *rpctrace.CommitCohortRef {
+	if ref == nil {
+		return nil
+	}
+	copy := *ref
+	return &copy
+}
+
+// authorityWriterFence rejects an exact append whose writer authority is lower
+// than the replica's durable promise. An item without an explicit writer is
+// fenced by its proposal's own authority. Non-exact appends are not replicated
+// log writes and are unaffected.
+func authorityWriterFence(item AppendBatchItem, promise AuthorityPromise, present bool, loadErr error) error {
+	writer := item.WriterAuthority
+	if !item.ExactBaseOffset {
+		if writer != nil {
+			return channel.ErrInvalidArgument
+		}
+		return nil
+	}
+	if writer == nil {
+		writer = &AuthorityPromise{
+			ChannelEpoch: item.Proposal.ChannelEpoch, LeaderTerm: item.Proposal.LeaderTerm, FenceVersion: item.Proposal.FenceVersion,
+		}
+	} else if writer.IsZero() {
+		return channel.ErrInvalidArgument
+	}
+	if loadErr != nil {
+		return toChannelError(loadErr)
+	}
+	if present && writer.Compare(promise) < 0 {
+		return channel.ErrStaleAuthority
+	}
+	return nil
 }

@@ -91,16 +91,22 @@ and group rejections, including NoPersist/SyncOnce, bounded empty reads, and
 successful controls on both sides. Complete history must equal successful IDs.
 
 The `.gateway-distributions.json` companion exercises one/many UIDs against
-one/many Channels through actual WKProto bursts. Public gateway histograms must
-prove multi-record batches, with per-request ACK decisions and exact histories.
+one/many Channels through WKProto bursts. The many-user, many-Channel case
+sends adjacent pairs per connection and Channel within one Gateway shard.
+Public histograms must prove multi-record batches, with per-request ACK
+decisions and exact histories.
 Counter deltas include all related work in their public scope; do not interpret
 aggregate Slot groups as only the mandatory policy reads or claim timing gates.
 
 The `.network-admission.json` companion uses two voters per Slot, verifies
 owner/non-replica placement, stops the other voter, and paces 192 HTTP SENDs 5 ms apart beyond the cohort collection window.
-Require remote envelopes, positive receiver or ingress-cohort admission-busy evidence, at most 64 sampled
+Require remote envelopes, positive receiver or ingress-cohort admission-busy evidence, at most 128 sampled
 executing envelopes, drain to zero, all 503/zero identifiers and exact recovery
 history. This topology is a controlled quorum-loss fault, not an HA claim.
+The 192 requests mix 64 owner-local and 128 non-replica ingress calls, so the
+remote service's 128-handler bound cannot hide saturation of their shared gate.
+An 80-tick (4 s minimum) Slot election timeout exceeds the 2 s admission wait;
+leader stepdown must not hide domain saturation. Retain per-request ingress IDs.
 
 The `.leader-transfer.json` companion keeps user and Channel bans closed
 through separate public Manager Slot leader transfers. Record concurrent

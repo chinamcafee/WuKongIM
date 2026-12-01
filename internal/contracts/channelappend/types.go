@@ -2,6 +2,7 @@ package channelappend
 
 import (
 	"context"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"time"
 )
 
@@ -94,6 +95,9 @@ type AuthorityTarget struct {
 
 // SendCommand is an entry-agnostic SEND request.
 type SendCommand struct {
+	// PersonDirectoryFence is the immutable Ready proof captured before append.
+	// Router retries and node forwarding must preserve every component.
+	PersonDirectoryFence metadb.PersonDirectoryAppendFence
 	// FromUID is the authenticated sender uid.
 	FromUID string
 	// DeviceID is the authenticated gateway device id, used by trusted system-device sends.
@@ -180,6 +184,9 @@ type SendBatchItem struct {
 	Deadline time.Time
 	// Command is the SEND command.
 	Command SendCommand
+	// OrderChannel is the optional origin-only key for SEND preparation and
+	// result order. It does not participate in authority or append routing.
+	OrderChannel ChannelID
 	// AppendAdmission is trusted origin-only permission, never wire metadata.
 	// Router invokes it before every local/remote submission, including retries,
 	// then strips it before handing off accepted work. Failure forbids submission.

@@ -8,7 +8,6 @@ summary: Stores Channel message logs, indexes, checkpoints, retention state, sna
 ## Responsibility
 `pkg/db/message` persists node-local Channel logs with canonical leases, atomic append/follower apply,
 indexes, checkpoints, history, retention, inspection and portable backup/restore on `pkg/db/internal`.
-
 Compatibility maps Channel records/offsets and pinned retained Will receipts without transferring engine ownership or cluster authority.
 
 ## Boundaries
@@ -22,13 +21,13 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
 
 ## Main Flows
 
-1. Acquiring a Channel reuses one canonical entry; append and follower apply
-   transfer its locks/pins to terminal commit ownership, validate sequences and
-   duplicates, synchronously commit compatible batches, then publish all rows,
-   indexes, checkpoints, history, and frontiers atomically.
-   Exact quorum proposals persist versioned authority, command, range,
-   predecessor, entry identities, and paired command/range indexes in that same
-   synchronous commit; replica HW may advance atomically with its proposal.
+1. Batch append/apply/checkpoint admission releases earlier locks while a later
+   Channel is busy. Accepted mutations transfer canonical locks/pins through validation
+   and synchronous commit of rows, indexes, checkpoints, history and frontiers.
+   Exact quorum proposals persist versioned authority, command, range, predecessor,
+   entry identities and paired command/range indexes, with replica HW, atomically.
+   Sampled engine/class groups time lock acquisition and preparation before ownership/pins; a fixed known-mask child on the same span totals outer frontier/item-call wall time without new spans or per-item CPU attribution.
+   Shared wall intervals include retries/scheduling; rejected items gain no physical cohort membership.
 2. Reads scan complete primary rows or verified typed indexes, recover LEO
    lazily after reopen/reclamation, and use bounded durable verification for
    idempotency and newest-message lookup. Newest-first primary reads iterate
@@ -40,9 +39,8 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
    Catalog pages follow encoded key order; skip only the exact cursor key.
    Remote client-number lookups additionally cap inspected index entries and
    payload bytes, failing explicitly rather than returning partial matches.
-3. Snapshot, backup, restore, truncation, retention, and close stream or mutate
-   bounded batches while keeping rows, indexes, catalog, system state, leases,
-   and physical engine ownership consistent.
+3. Snapshot, backup, restore, truncation, retention and close use bounded batches
+   while keeping rows, indexes, catalog, system state, leases and engine ownership consistent.
 
 ## Invariants and Failure Semantics
 - Offline helpers preserve optional publication column 21 and verify proposal
@@ -68,7 +66,8 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   this derived keyspace.
 - Sequences are contiguous and monotonic. A durable append updates its primary
   row, global message-ID index, idempotency/client index, sender index, and
-  catalog as one atomic unit where applicable.
+  catalog as one atomic unit where applicable. System 19 holds the durable authority promise outside the log: an exact append whose writer authority (or, without one, its proposal's own authority) is below it is rejected; only an explicit higher writer raises it in the same commit.
+- Admitted promises share one synchronous batch per store. Canonical locks avoid hold-and-wait; input-order comparisons, durability-before-publication and ownership through commit remain mandatory.
 - A 32,768-entry bounded warm cache retains LEO, idempotency membership, and the
   last committed exact proposal/entry identity across Channel lease reclamation.
   It also shares immutable encoded keys across matching identity generations;
@@ -85,13 +84,14 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   overlaps, or checkpoints above LEO are corruption.
 - Idempotency filter negatives may avoid a read; possible hits always verify
   durable index and message data. Saturation can increase reads, never admit a
-  duplicate.
+  duplicate. Up to eight keys retain hash pairs; promotion copies every pair into
+  the Bloom layer.
 - Native index 4 retains channel/client uniqueness; sequence index 3 preserves all imported/history matches and is maintained by append/trim/truncate. Runtime batching coalesces identical retries while serializing conflicting bodies/senders.
 - Keyed Wills derive unique index 8 from publication metadata and UID; client
   index 3 preserves history lookup while native index 4 stays separate. Will
   uniqueness uses durable point proofs without the native negative filter. System 16 atomically retains compact Will receipts across prefix trim; still-present legacy originals can materialize them during trim, while suffix rollback removes matching receipts.
 - Caller cancellation stops waiting but cannot release commit-owned locks or
-  pins before build, physical commit, publish, or terminal shutdown.
+  pins before build, physical commit, publish, or terminal shutdown. Native timings retain availability and count physical batches, not logical requests. Optional typed commit observation binds only prepared writers and dependent staged replays; already-durable independent rows and filtered failures never inherit a sibling cohort. Bounded owner sets retain no caller context/payload. Two whole links distinguish discarded/rebuilt attempts, copied native facts and terminal cleanup; continuous windows are not legacy phase sums, and published Traces never reopen.
 - Retention and truncation remove primary and secondary rows together. Logical
   retention preserves canonical lookup state until physical deletion.
   MQTT System 12 clamps physical trim at copied-through independently of logical visibility.
@@ -103,7 +103,7 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
   Replay table 2 atomically stores canonical content/counters; index 2 meters ranges.
   Preparation returns covered pages before extending, preserving short-page retries.
   Transfer requires committed log proofs plus an independent full-content digest;
-  native hashes omit fields. Local copy/import never advances System 12 or proves quorum.
+  native hashes omit fields. Local copy/import never advances System 12 or proves quorum. Verified replay imports retain sufficient larger prepaid charges despite native size hints; insufficient/corrupt receipts fail closed and ordinary funding remains exact.
   Format-5 anchors journal controls in System 14; pinned source/latest reads optionally
   include exact command lookup; planning also proves at most 64 maintenance-tail positions. Trims retain journals; suffix replacement
   removes pending entries. Backups require matching journals and format versions.
@@ -135,11 +135,12 @@ Compatibility maps Channel records/offsets and pinned retained Will receipts wit
 - Backup count and content come from one pinned view; restore is exact-retry
   idempotent, conflicts with different state, and cleans partial rows in bounded
   batches before retry.
+  Both backup APIs release their view before EOF/error; Close cancels and
+  unblocks writes, then joins the producer before callers close the database.
   Native/full/pruned/Will-receipt backups use versions 1/2/3/4. Byte and streaming imports share preflight for chains, originals/trim proof and immutable target receipts; allocation high-water statistics include receipts.
   Restore rebuilds meters without global IDs, publishing baseline/frontier together after the suffix; legacy header frontiers wait until then.
 
-Message System 17 stores derived source-shared original plus future replay charges; System 18 stores one exact prepared/consumed/canceled funding ticket per Channel. Preparation/cancellation and charge rows commit atomically. One node-owned unknown physical proof survives handle reclamation; only exact charge witnesses or canceled/deleted proof settles it. Periodic exact cancellation skips busy locks, shares normal original-presence checks and transfers locks/pins to the existing managed commit owner; caller expiry retains charged proof. Suffix replacement excludes an unresolved refund on the same Channel. Restart/restore scans canonical sources in bounded pages, rebuilds charges and retains unknown debt. Only independently verified native control formats 4–7 are uncharged; ordinary SyncOnce content is charged.
-
+Message System 17 stores derived source-shared original plus future replay charges; System 18 stores one exact prepared/consumed/canceled funding ticket per Channel. Preparation/cancellation and charge rows commit atomically. Incoming funding validates its log chain before refusing a previous unresolved ticket, so a missing original reports exact repair progress without replacing its ticket or refunding its charge. One node-owned unknown physical proof survives handle reclamation; only exact charge witnesses or canceled/deleted proof settles it. Periodic exact cancellation skips busy locks, shares normal original-presence checks and transfers locks/pins to the existing managed commit owner; caller expiry retains charged proof. Suffix replacement excludes an unresolved refund on the same Channel. Restart/restore scans canonical sources in bounded pages, rebuilds charges and retains unknown debt. Write readiness registers that debt under nonwaiting budget ownership; exact initialization may succeed even when growth is refused, while missing/changed rosters and uncertain receipts stay closed. Only independently verified native control formats 4–7 are uncharged; ordinary SyncOnce content is charged.
 ## Read First
 - [Database lifecycle](db.go), [Channel lease](channel_log.go), [Atomic append](append.go), [Indexes](indexes.go), [Snapshots](snapshot.go)
 

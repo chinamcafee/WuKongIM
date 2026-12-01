@@ -4,17 +4,14 @@ import {
   benchHTTP,
   benchmarkWorkerHTTP,
   chatLifecycleWorkerHTTP,
+  ciCheckSelectorCommands,
   cloudAnalysisHTTP,
   cloudAnalysisMCPTools,
   debugHTTP,
-  issueAgentCLICommands,
   managerRoutes,
   nodeTransportServices,
   operationsMCPTools,
   pluginHostRPCPaths,
-  reviewAgentCLICommands,
-  reviewCheckMCPTools,
-  reviewCheckSelectorCommands,
   webhookEvents,
 } from './api-surface-contracts';
 
@@ -81,7 +78,7 @@ describe('operations HTTP surface', () => {
     ].filter((route) => route.includes(' /debug/'));
     const benchActual = parseGinCalls(server, { bench: '/bench/v1' });
 
-    expect(debugHTTP).toHaveLength(9);
+    expect(debugHTTP).toHaveLength(10);
     expect(benchHTTP).toHaveLength(12);
     expect(sorted(debugActual)).toEqual(
       sorted(debugHTTP.map(({ method, path }) => routeKey(method, path))),
@@ -94,10 +91,18 @@ describe('operations HTTP surface', () => {
     expect(server).toContain('if s.benchToken != "" {');
     expect(server).toContain('if s.benchTerminalFence != nil && s.benchToken != "" {');
   });
+
+  test('keeps retained SEND attempt queries behind a configured bearer', async () => {
+    const query = debugHTTP.find(({ path }) => path === '/debug/diagnostics/send-attempts/query');
+    expect(query).toMatchObject({ method: 'POST', audience: 'operator', stability: 'unstable' });
+    expect(query?.authentication).toContain('non-empty bench.api_token');
+    const handler = await source('../../internal/access/api/send_attempt_query.go');
+    expect(handler).toMatch(/s == nil \|\| s\.benchToken == ""[\s\S]*?http\.StatusNotFound/u);
+  });
 });
 
 describe('Manager private surface', () => {
-  test('matches all 112 registered method and path pairs', async () => {
+  test('matches all 113 registered method and path pairs', async () => {
     const [server, backups, restore] = await Promise.all([
       source('../../internal/access/manager/server.go'),
       source('../../internal/access/manager/backups.go'),
@@ -134,14 +139,14 @@ describe('Manager private surface', () => {
       ...parseGinCalls(restore, { restore: '/manager/backups' }),
     ].filter((route) => route === 'ANY /mcp' || route.includes(' /manager'));
 
-    expect(managerRoutes).toHaveLength(112);
-    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(112);
+    expect(managerRoutes).toHaveLength(113);
+    expect(new Set(managerRoutes.map(({ method, path }) => routeKey(method, path))).size).toBe(113);
     expect(sorted(actual)).toEqual(
       sorted(managerRoutes.map(({ method, path }) => routeKey(method, path))),
     );
   });
 
-  test('records the real auth-off exceptions instead of promising blanket denial', async () => {
+  test('publishes only authentication status when Manager authentication is disabled', async () => {
     const [server, backups, restore, mcp] = await Promise.all([
       source('../../internal/access/manager/server.go'),
       source('../../internal/access/manager/backups.go'),
@@ -154,10 +159,11 @@ describe('Manager private surface', () => {
     const backupWrite = managerRoutes.find(({ path }) => path === '/manager/backups/jobs');
     const restoreWrite = managerRoutes.find(({ path }) => path.endsWith('/:archive_id/restore'));
 
-    expect(ordinaryWrite?.authOff).toBe('unguarded');
+    expect(ordinaryWrite?.authOff).toBe('fail-closed');
+    expect(managerRoutes.filter(({ authOff }) => authOff === 'public').map(({ path }) => path)).toEqual(['/manager/auth-status']);
     expect(backupWrite?.authOff).toBe('fail-closed');
     expect(restoreWrite?.authOff).toBe('fail-closed');
-    expect(server).toMatch(/if s\.auth\.enabled\(\) \{[\s\S]*channelWrites\.Use/u);
+    expect(server).toMatch(/s\.engine\.GET\("\/manager\/auth-status"[\s\S]*?if !s\.auth\.enabled\(\) \{\s*return\s*\}/u);
     expect(backups).toContain('writes.Use(s.requireAuthenticatedBackupWrites())');
     expect(restore).toContain('restore.Use(s.requireExplicitPermission("cluster.restore", "w"))');
     expect(mcp).toMatch(/!s\.auth\.enabled\(\)[\s\S]*manager_auth_required/u);
@@ -186,7 +192,7 @@ describe('cluster transport catalog', () => {
     for (const match of ids.matchAll(/^const ((?:RPC|Msg)[A-Za-z0-9]+) uint8 = (\d+)$/gmu)) {
       parsed.push({symbol: match[1], id: Number(match[2])});
     }
-    expect(nodeTransportServices).toHaveLength(78);
+    expect(nodeTransportServices).toHaveLength(81);
     expect(parsed.sort((a, b) => a.id - b.id)).toEqual(
       nodeTransportServices
         .map(({ id, symbol }) => ({ id, symbol }))
@@ -202,8 +208,8 @@ describe('cluster transport catalog', () => {
       ([, name, symbol]) => `${name}:${symbol}`,
     );
 
-    // The Go test map covers only part of MQTT; ids.go is the complete authority.
-    const mqttAliasesOutsideTestMap = [
+    // The Go test map is partial; ids.go and its alias switch remain authoritative.
+    const aliasesOutsideTestMap = [
       'RPCChannelMQTTReplay', 'RPCChannelMQTTCopy', 'RPCChannelMQTTAnchor',
       'RPCChannelMQTTPlan', 'RPCChannelMQTTRepair', 'RPCChannelMQTTRecovery',
       'RPCChannelMQTTRetirement', 'RPCChannelMQTTRetirementSelection',
@@ -212,11 +218,11 @@ describe('cluster transport catalog', () => {
     ];
     expect(sorted(actual)).toEqual(
       sorted(nodeTransportServices
-        .filter(({ symbol }) => !mqttAliasesOutsideTestMap.includes(symbol))
+        .filter(({ symbol }) => !aliasesOutsideTestMap.includes(symbol))
         .map(({ name, symbol }) => `${name}:${symbol}`)),
     );
     const ids = await source('../../pkg/cluster/net/ids.go');
-    for (const symbol of mqttAliasesOutsideTestMap) {
+    for (const symbol of aliasesOutsideTestMap) {
       const alias = ids.match(new RegExp(`case ${symbol}:\\s*return "([^"]+)"`))?.[1];
       expect(alias, symbol).toBeDefined();
       expect(nodeTransportServices.find((service) => service.symbol === symbol)?.name)
@@ -261,18 +267,10 @@ describe('MCP and agent-only contracts', () => {
     expect(cloudTools).toEqual([...cloudAnalysisMCPTools]);
   });
 
-  test('matches Review Check MCP and strict agent CLI selectors', async () => {
-    const [checkMCP, issueCLI, reviewCLI, selectorCLI] = await Promise.all([
-      source('../../internal/access/reviewagentcheckmcp/server.go'),
-      source('../../internal/access/issueagentcli/command.go'),
-      source('../../internal/access/reviewagentcli/command.go'),
-      source('../../cmd/wkreviewcheck/main.go'),
-    ]);
+  test('matches the named CI check selectors', async () => {
+    const selectorCLI = await source('../../cmd/wkcicheck/main.go');
 
-    expect(parseStringArray(checkMCP, 'toolNames')).toEqual([...reviewCheckMCPTools]);
-    expect(parseSwitchCases(issueCLI)).toEqual([...issueAgentCLICommands]);
-    expect(parseSwitchCases(reviewCLI)).toEqual([...reviewAgentCLICommands]);
-    expect(parseSwitchCases(selectorCLI)).toEqual([...reviewCheckSelectorCommands]);
+    expect(parseSwitchCases(selectorCLI)).toEqual([...ciCheckSelectorCommands]);
   });
 
   test('matches Cloud Analysis HTTP mounts', async () => {

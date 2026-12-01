@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"sync"
 	"time"
@@ -39,8 +38,10 @@ type CheckpointEvidence struct {
 	MetaCreate        MetaCreateAccountingSnapshot
 	Resources         ReportResourceEvidence
 	Cluster           ReportClusterEvidence
-	Verdict           VerdictSnapshot
-	Capacity          ReportCapacityEvidence
+	// LatencyWindow is the exact reducer proof; empty evidence cannot support a successful verdict.
+	LatencyWindow VerdictLatencyWindowSnapshot
+	Verdict       VerdictSnapshot
+	Capacity      ReportCapacityEvidence
 	// Continuous proves this report is an in-process boundary in the formal
 	// Soak-to-capacity chain, never a restartable checkpoint.
 	Continuous bool
@@ -107,10 +108,10 @@ func (r *CheckpointRecorder) CaptureAndWrite(
 	outputs CheckpointOutputPaths,
 ) (Report, error) {
 	if r == nil {
-		return Report{}, ErrCheckpointConfig
+		return Report{}, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointConfig)
 	}
 	if outputs.JSON == "" || outputs.Markdown == "" || filepath.Clean(outputs.JSON) == filepath.Clean(outputs.Markdown) {
-		return Report{}, ErrCheckpointOutput
+		return Report{}, newFinalizationError("write_json", "invalid_paths", ErrCheckpointOutput)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -122,10 +123,10 @@ func (r *CheckpointRecorder) CaptureAndWrite(
 		return Report{}, err
 	}
 	if err := WriteReportAtomic(outputs.JSON, report, ReportFormatJSON); err != nil {
-		return Report{}, fmt.Errorf("%w: JSON: %v", ErrCheckpointOutput, err)
+		return Report{}, newFinalizationError("write_json", "output_failed", errors.Join(ErrCheckpointOutput, err))
 	}
 	if err := WriteReportAtomic(outputs.Markdown, report, ReportFormatMarkdown); err != nil {
-		return Report{}, fmt.Errorf("%w: Markdown: %v", ErrCheckpointOutput, err)
+		return Report{}, newFinalizationError("write_markdown", "output_failed", errors.Join(ErrCheckpointOutput, err))
 	}
 	r.aggregator = nextAggregator
 	r.datasetDigest = datasetDigest
@@ -143,12 +144,12 @@ func (r *CheckpointRecorder) prepareLocked(
 	at = at.Round(0)
 	if r.closed || at.IsZero() || processElapsed < 0 || !validCheckpointEvidence(evidence) {
 		if !validCheckpointEvidence(evidence) {
-			return Report{}, nil, "", false, false, ErrCheckpointEvidence
+			return Report{}, nil, "", false, false, newFinalizationError("checkpoint_evidence", "invalid_evidence", ErrCheckpointEvidence)
 		}
-		return Report{}, nil, "", false, false, ErrCheckpointSequence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointSequence)
 	}
 	if r.datasetDigest != "" && evidence.DatasetDigest != r.datasetDigest {
-		return Report{}, nil, "", false, false, ErrCheckpointEvidence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_evidence", "dataset_mismatch", ErrCheckpointEvidence)
 	}
 
 	checkpointElapsed := r.cfg.Thresholds.Timeline.Checkpoint
@@ -156,20 +157,24 @@ func (r *CheckpointRecorder) prepareLocked(
 	kind := CheckpointQualification
 	terminal := evidence.Verdict.Terminal
 	if r.cfg.Mode == ModeSoak && terminal && successfulVerdict(evidence.Verdict) && processElapsed < finalElapsed {
-		return Report{}, nil, "", false, false, ErrCheckpointSequence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointSequence)
 	}
 	switch {
 	case r.cfg.Mode == ModeCapacity && terminal:
+		kind = CheckpointFinal
+	case r.cfg.Stage == StageFormal && terminal && !successfulVerdict(evidence.Verdict):
+		// An early failure can occur on the first qualification cut itself.
+		// It owns the terminal artifact slot even without a qualification report.
 		kind = CheckpointFinal
 	case terminal && processElapsed < checkpointElapsed:
 		kind = CheckpointFinal
 	case !r.qualificationCaptured:
 		if processElapsed < checkpointElapsed {
-			return Report{}, nil, "", false, false, ErrCheckpointSequence
+			return Report{}, nil, "", false, false, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointSequence)
 		}
 		if processElapsed >= finalElapsed {
 			if !terminal || (r.cfg.Stage == StageFormal && evidence.Verdict.Outcome == VerdictPass) {
-				return Report{}, nil, "", false, false, ErrCheckpointSequence
+				return Report{}, nil, "", false, false, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointSequence)
 			}
 			kind = CheckpointFinal
 		} else {
@@ -178,27 +183,27 @@ func (r *CheckpointRecorder) prepareLocked(
 	case terminal:
 		kind = CheckpointFinal
 	case processElapsed < finalElapsed:
-		return Report{}, nil, "", false, false, ErrCheckpointSequence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_sequence", "invalid", ErrCheckpointSequence)
 	default:
 		kind = CheckpointFinal
 	}
 	if kind == CheckpointFinal && !terminal {
-		return Report{}, nil, "", false, false, ErrCheckpointEvidence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_evidence", "invalid_evidence", ErrCheckpointEvidence)
 	}
 	if !validCheckpointSnapshotsForCut(
 		snapshots, processElapsed, kind, evidence.Verdict, evidence.Continuous && r.cfg.Mode == ModeSoak,
 	) {
-		return Report{}, nil, "", false, false, ErrCheckpointEvidence
+		return Report{}, nil, "", false, false, newFinalizationError("checkpoint_evidence", "invalid_snapshot_cut", ErrCheckpointEvidence)
 	}
 
 	nextAggregator := cloneCheckpointAggregator(r.aggregator)
 	aggregated, err := nextAggregator.Aggregate(snapshots)
 	if err != nil {
-		return Report{}, nil, "", false, false, err
+		return Report{}, nil, "", false, false, newFinalizationError("snapshot_aggregate", string(productionControllerSnapshotFailureReason(err)), err)
 	}
 	report := r.buildReport(kind, at, processElapsed, aggregated, evidence)
 	if err := validateReport(report); err != nil {
-		return Report{}, nil, "", false, false, ErrCheckpointEvidence
+		return Report{}, nil, "", false, false, newFinalizationError("report_validation", "invalid", errors.Join(ErrCheckpointEvidence, err))
 	}
 	qualificationCaptured := r.qualificationCaptured
 	closed := r.closed
@@ -234,17 +239,20 @@ func (r *CheckpointRecorder) buildReport(
 	resources := evidence.Resources
 	resources.Retention = verdict.Retention
 	final := verdict.Terminal || kind == CheckpointFinal
+	schemaVersion, thresholdVersion := r.cfg.reportVersions()
 	return Report{
-		SchemaVersion: ReportSchemaVersion, ThresholdVersion: ReportThresholdVersion, DesignProfile: ReportDesignProfile,
+		SchemaVersion: schemaVersion, ThresholdVersion: thresholdVersion, DesignProfile: ReportDesignProfile,
 		ConfigDigest: r.configDigest, DatasetDigest: evidence.DatasetDigest,
-		Thresholds: r.cfg.Thresholds, Profile: r.cfg.Profile, Mode: r.cfg.Mode, Stage: r.cfg.Stage,
+		Qualification: reportQualification(r.cfg.Profile, r.cfg.Stage),
+		Thresholds:    r.cfg.Thresholds, Profile: r.cfg.Profile, Mode: r.cfg.Mode, Stage: r.cfg.Stage,
 		RunDuration: r.cfg.RunDuration, Kind: kind,
 		Final: final, Continue: !final, Continuous: evidence.Continuous,
 		Fence: ReportFence{RunHash: hashReportValue(r.fence.RunID), AssignmentHash: hashReportValue(r.fence.AssignmentID), Generation: r.fence.Generation},
 		Window: ReportTimeWindow{
 			Start: r.start, WarmupEnd: r.start.Add(r.cfg.Thresholds.Timeline.Warmup),
-			QualificationAt: r.start.Add(r.cfg.Thresholds.Timeline.Checkpoint),
-			FinalAt:         r.start.Add(r.cfg.measuredDuration()), End: at, Elapsed: processElapsed,
+			LatencyWarmupEnd: r.start.Add(r.cfg.Thresholds.Timeline.LatencyWarmup),
+			QualificationAt:  r.start.Add(r.cfg.Thresholds.Timeline.Checkpoint),
+			FinalAt:          r.start.Add(r.cfg.measuredDuration()), End: at, Elapsed: processElapsed,
 		},
 		MinimumWorkerUptime: snapshot.MinimumUptime,
 		Topology: ReportTopologyProof{
@@ -258,7 +266,8 @@ func (r *CheckpointRecorder) buildReport(
 		EvidenceClassification: snapshot.EvidenceClassification, EvidenceCounts: snapshot.EvidenceCounts,
 		Lifecycle: evidence.Lifecycle, MetaCreate: evidence.MetaCreate,
 		Latency: ReportLatencyEvidence{
-			HotSendACK: snapshot.HotSendackLatency, ColdFirstCreateSendACK: snapshot.ColdFirstCreateSendackLatency,
+			QualificationWindow: projectReportLatencyQualification(evidence.LatencyWindow, r.start, processElapsed, r.cfg.Thresholds),
+			HotSendACK:          snapshot.HotSendackLatency, ColdFirstCreateSendACK: snapshot.ColdFirstCreateSendackLatency,
 			WorkerLifecycleReheatSendACK: snapshot.LifecycleReheatSendackLatency,
 			ReceiveACK:                   snapshot.RecvackLatency,
 			SendPendingToWrite:           snapshot.SendPendingToWriteLatency,
@@ -283,6 +292,7 @@ func projectReportVerdict(snapshot VerdictSnapshot) ReportVerdictEvidence {
 		CleanupErrorCount: snapshot.CleanupErrorCount, CleanupErrors: append([]VerdictCleanupErrorCode(nil), snapshot.CleanupErrors...),
 		LatencyWarnings:     ReportLatencyWarnings{Hot: snapshot.LatencyWarnings.Hot, Cold: snapshot.LatencyWarnings.Cold, Sync: snapshot.LatencyWarnings.Sync},
 		LatencyAnomalyCount: snapshot.LatencyAnomalyCount, LatencyAnomalies: anomalies, Retention: projectReportRetention(snapshot.Retention),
+		LatencyGate: cloneVerdictLatencyGate(snapshot.LatencyGate),
 	}
 }
 

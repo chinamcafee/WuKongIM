@@ -10,6 +10,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/dberrors"
 	"github.com/WuKongIM/WuKongIM/pkg/db/internal/engine"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 )
 
 const (
@@ -44,6 +45,8 @@ type Lane struct {
 
 // BatchEvent describes one physical commit attempt produced by the coordinator.
 type BatchEvent struct {
+	// CohortRef is optional selected-observation identity for this actual Build.
+	CohortRef *rpctrace.CommitCohortRef `json:"cohort_ref,omitempty"`
 	// Requests is the number of logical requests grouped into the physical commit.
 	Requests int
 	// Records is the total logical record count in the grouped requests.
@@ -60,6 +63,9 @@ type BatchEvent struct {
 	PublishDuration time.Duration
 	// TotalDuration is the sum of collect, build, commit, and publish durations.
 	TotalDuration time.Duration
+	// Native is available only when this physical batch completed native commit work.
+	// Its nested durations do not extend TotalDuration or form RPC spans.
+	Native engine.NativeCommitStats
 	// Err is set when build, commit, publish, or close failed the batch.
 	Err error
 }
@@ -94,7 +100,8 @@ type RequestObserver interface {
 
 // Config controls group commit behavior.
 type Config struct {
-	// FlushWindow is the maximum time spent collecting adjacent requests.
+	// FlushWindow bounds waiting for additional arrivals. After it expires, one
+	// bounded snapshot of already queued requests may join the batch without waiting.
 	FlushWindow time.Duration
 	// QueueSize bounds waiting requests.
 	QueueSize int
@@ -112,6 +119,8 @@ type Config struct {
 
 // Request is one logical durable mutation.
 type Request struct {
+	// CommitObservation carries sampled owners only, never cancellation or payload.
+	CommitObservation rpctrace.CommitObservation `json:"-"`
 	// Lane identifies the logical commit lane.
 	Lane Lane
 	// Partition identifies the logical partition affected by the request.
@@ -187,6 +196,8 @@ type pendingRequest struct {
 	finalizeOnce     *sync.Once
 	queueSlotOnce    *sync.Once
 	releaseQueueSlot func()
+	// trace is optional fixed observation state shared by every copy of this receipt.
+	trace *requestTrace
 }
 
 type coordinatorShard struct {
@@ -248,6 +259,8 @@ func (c *Coordinator) Submit(ctx context.Context, req Request) (err error) {
 // known before physical commit admission or became ambiguous afterward.
 func (c *Coordinator) SubmitWithOutcome(ctx context.Context, req Request) (result SubmitResult) {
 	pending := newPendingRequest(req)
+	pending.trace = newRequestTrace(ctx, req.CommitObservation)
+	defer pending.trace.finishSubmit()
 	if c == nil || c.db == nil || req.Build == nil {
 		result = SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: dberrors.ErrInvalidArgument}
 		pending.complete(result)
@@ -309,6 +322,9 @@ func (c *Coordinator) submitResult(ctx context.Context, pending pendingRequest) 
 		pending.complete(result)
 		return result
 	}
+	// Admission measures queue-credit acquisition; queue time includes reserved
+	// credit before intake handoff and all owner-local priority-buffer residence.
+	pending.trace.advance(rpctrace.StageCommitQueue, rpctrace.ResultOK)
 	select {
 	case c.requests <- pending:
 		c.acceptMu.RUnlock()
@@ -352,8 +368,17 @@ func newPendingRequest(req Request) pendingRequest {
 
 func (r pendingRequest) complete(result SubmitResult) {
 	r.finalizeOnce.Do(func() {
+		r.trace.finish(commitTraceResult(result.Err))
 		r.releaseQueued()
-		if r.Finalize != nil {
+		if attempt, observed := r.trace.currentCohort(); observed {
+			if r.Finalize != nil {
+				attempt.StartFinalize(time.Now())
+				r.Finalize()
+				attempt.EndFinalize(time.Now())
+			} else {
+				attempt.EndTerminalWithoutFinalize(time.Now())
+			}
+		} else if r.Finalize != nil {
 			r.Finalize()
 		}
 		r.done <- result
@@ -422,7 +447,7 @@ func (c *Coordinator) nextRequest() (pendingRequest, bool) {
 	}
 	c.drainIncoming()
 	if req, ok := c.popPending(true); ok {
-		req.releaseQueued()
+		req.enterBatch()
 		c.observeQueueDepth()
 		return req, true
 	}
@@ -438,7 +463,7 @@ func (c *Coordinator) nextRequest() (pendingRequest, bool) {
 		if !ok {
 			return pendingRequest{}, false
 		}
-		req.releaseQueued()
+		req.enterBatch()
 		c.observeQueueDepth()
 		return req, true
 	}
@@ -465,7 +490,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 				c.requeueFront(req)
 				return batch
 			}
-			req.releaseQueued()
+			req.enterBatch()
 			batch.requests = append(batch.requests, req)
 			if c.limitReached(batch) {
 				return batch
@@ -478,7 +503,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 	for {
 		select {
 		case <-timer.C:
-			return batch
+			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
 			batch.closed = true
 			return batch
@@ -490,7 +515,7 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 				c.requeueFront(req)
 				return batch
 			}
-			req.releaseQueued()
+			req.enterBatch()
 			batch.requests = append(batch.requests, req)
 			if c.limitReached(batch) {
 				return batch
@@ -501,12 +526,49 @@ func (c *Coordinator) collect(first pendingRequest) requestBatch {
 		case req := <-c.requests:
 			c.enqueuePending(req)
 		case <-timer.C:
-			return batch
+			return c.collectQueuedSnapshot(batch)
 		case <-c.stopCh:
 			batch.closed = true
 			return batch
 		}
 	}
+}
+
+// collectQueuedSnapshot admits only the queue observed after the wait window.
+// Releasing credits may admit new submissions; those stay in intake for the
+// next cohort, so arrivals cannot prolong this drain even without size limits.
+func (c *Coordinator) collectQueuedSnapshot(batch requestBatch) requestBatch {
+	if c.stopped() {
+		batch.closed = true
+		return batch
+	}
+	incoming := len(c.requests)
+	for i := 0; i < incoming; i++ {
+		c.enqueuePending(<-c.requests)
+	}
+	c.mu.Lock()
+	remaining := len(c.pendingHigh) + len(c.pendingNormal)
+	c.mu.Unlock()
+	for i := 0; i < remaining; i++ {
+		if c.stopped() {
+			batch.closed = true
+			return batch
+		}
+		req, ok := c.popPending(false)
+		if !ok {
+			return batch
+		}
+		if c.wouldExceed(batch, req) {
+			c.requeueFront(req)
+			return batch
+		}
+		req.enterBatch()
+		batch.requests = append(batch.requests, req)
+		if c.limitReached(batch) {
+			return batch
+		}
+	}
+	return batch
 }
 
 func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
@@ -523,13 +585,24 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 		reqs.completeAll(SubmitResult{Outcome: OutcomeDefinitelyNotCommitted, Err: ErrClosed})
 		return
 	}
+	cohortRef := reqs.beginCohort()
+	reqs.traceStage(rpctrace.StageCommitBuild, rpctrace.ResultOK)
 	batch := c.db.NewBatch()
 	defer batch.Close()
 	buildStarted := time.Now()
+	reqs.phaseStart(rpctrace.CommitPhaseBuild, buildStarted)
 	for index, req := range reqs.requests {
 		if err := req.Build(batch); err != nil {
-			buildDuration := time.Since(buildStarted)
+			buildEnded := time.Now()
+			buildDuration := buildEnded.Sub(buildStarted)
+			reqs.phaseEnd(rpctrace.CommitPhaseBuild, buildEnded)
+			for position, candidate := range reqs.requests {
+				rebuilding := position != index && candidate.RebuildOnGroupAbort && len(reqs.requests) > 1
+				candidate.trace.physicalEnd(buildEnded, buildDuration, engine.NativeCommitStats{}, OutcomeDefinitelyNotCommitted, !rebuilding)
+			}
+			reqs.finishTrace(commitTraceResult(err))
 			c.observeBatch(BatchEvent{
+				CohortRef:       cohortRef,
 				Requests:        requests,
 				Records:         records,
 				Bytes:           bytes,
@@ -552,28 +625,44 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 			return
 		}
 	}
-	buildDuration := time.Since(buildStarted)
+	buildEnded := time.Now()
+	buildDuration := buildEnded.Sub(buildStarted)
+	reqs.phaseEnd(rpctrace.CommitPhaseBuild, buildEnded)
 	c.mu.Lock()
 	commitFunc := c.commitFunc
 	c.mu.Unlock()
 	commitStarted := time.Now()
+	reqs.phaseStart(rpctrace.CommitPhaseDurable, commitStarted)
+	reqs.traceStage(rpctrace.StageCommitDurable, rpctrace.ResultOK)
 	if err := commitFunc(batch); err != nil {
-		commitDuration := time.Since(commitStarted)
+		commitEnded := time.Now()
+		commitDuration := commitEnded.Sub(commitStarted)
+		reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)
+		native := batch.CommitStats()
+		reqs.physicalEnd(commitEnded, buildDuration+commitDuration, native, OutcomeUnknown)
+		reqs.finishTrace(commitTraceResult(err))
 		c.observeBatch(BatchEvent{
+			CohortRef:       cohortRef,
 			Requests:        requests,
 			Records:         records,
 			Bytes:           bytes,
 			CollectDuration: collectDuration,
 			BuildDuration:   buildDuration,
 			CommitDuration:  commitDuration,
+			Native:          native,
 			TotalDuration:   collectDuration + buildDuration + commitDuration,
 			Err:             err,
 		})
 		reqs.completeAll(SubmitResult{Outcome: OutcomeUnknown, Err: err})
 		return
 	}
-	commitDuration := time.Since(commitStarted)
+	commitEnded := time.Now()
+	commitDuration := commitEnded.Sub(commitStarted)
+	reqs.phaseEnd(rpctrace.CommitPhaseDurable, commitEnded)
+	native := batch.CommitStats()
+	reqs.traceStage(rpctrace.StageCommitPublish, rpctrace.ResultOK)
 	publishStarted := time.Now()
+	reqs.phaseStart(rpctrace.CommitPhasePublish, publishStarted)
 	var publishErr error
 	publishResults := make([]error, len(reqs.requests))
 	for i, req := range reqs.requests {
@@ -586,8 +675,17 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 			}
 		}
 	}
-	publishDuration := time.Since(publishStarted)
+	publishEnded := time.Now()
+	publishDuration := publishEnded.Sub(publishStarted)
+	reqs.phaseEnd(rpctrace.CommitPhasePublish, publishEnded)
+	reqs.physicalEnd(publishEnded, buildDuration+commitDuration+publishDuration, native, OutcomeCommitted)
+	// Publication spans cover every group callback, excluding the later Finalize
+	// resource release and observer callbacks; their results stay request-aligned.
+	for i, req := range reqs.requests {
+		req.trace.finish(commitTraceResult(publishResults[i]))
+	}
 	c.observeBatch(BatchEvent{
+		CohortRef:       cohortRef,
 		Requests:        requests,
 		Records:         records,
 		Bytes:           bytes,
@@ -595,6 +693,7 @@ func (c *Coordinator) commit(reqs requestBatch, collectDuration time.Duration) {
 		BuildDuration:   buildDuration,
 		CommitDuration:  commitDuration,
 		PublishDuration: publishDuration,
+		Native:          native,
 		TotalDuration:   collectDuration + buildDuration + commitDuration + publishDuration,
 		Err:             publishErr,
 	})

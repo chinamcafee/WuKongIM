@@ -38,12 +38,25 @@ It does not perform permission checks, durable append, routing, or delivery.
 - A trusted process-local item callback grants append submission only at the origin
   router, including retries. It is stripped before local handoff and never encoded
   in node RPC or stored as publication metadata. Cloning preserves the same callback.
+- The optional origin order key controls Gateway message preparation and result
+  publication. Append authority still resolves the Channel from the command.
 - Authority target carries complete route generation and observed write-fence
   state. Route generation orders cache projection and the durable quorum authority.
 - Append requests carry expected authority/leader epochs and an optional exact durable route.
   Nonzero routes require complete epochs and quorum commit; adapters cannot rewrite intent.
+- Person-directory Ready proofs bind directory generation and runtime epochs/route
+  from one permission snapshot. Commands preserve them through hooks, queues,
+  routing retries and node request 4; a newer route requires a new invocation.
 - Server-allocated message-ID proof applies to every item and skips only
   existing-ID reads; sender/client idempotency remains mandatory.
+- Optional submission failure diagnostics are copied immutable durations without
+  identities. Extraction distinguishes missing observations from measured zero
+  and preserves the wrapped error's classification and submission proof.
+  Original-job queue observations separate Channel dependency from ready-worker
+  wait. Dependency ends at predecessor release or sealed execution-cohort
+  takeover; a selected cohort successor has zero independent ready-worker wait.
+  Single-item routing observations aggregate actual attempts across retry;
+  unobserved multi-item paths do not supply zero intervals.
 
 `ErrAppendNotSubmitted` proves this complete origin invocation dispatched no new original mutation. It grants no positive publication receipt and must be suppressed after any prior ambiguous submission; error text and deadlines cannot supply it.
 

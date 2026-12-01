@@ -454,6 +454,8 @@ func gatewaySendackReasonLabel(reason messageusecase.Reason) string {
 		return "send_ban"
 	case messageusecase.ReasonSystemError:
 		return "system_error"
+	case messageusecase.ReasonSystemBusy:
+		return "system_busy"
 	case messageusecase.ReasonUnsupported:
 		return "unsupported"
 	default:
@@ -1488,6 +1490,17 @@ func (o storageCommitMetricsObserver) ObserveCommitCoordinatorBatch(event messag
 		CommitDuration:  event.CommitDuration,
 		PublishDuration: event.PublishDuration,
 		TotalDuration:   event.TotalDuration,
+
+		Native: obsmetrics.StorageNativeCommitObservation{
+			Available:                   event.Native.Available,
+			TotalDuration:               event.Native.TotalDuration,
+			SemaphoreWaitDuration:       event.Native.SemaphoreWaitDuration,
+			WALQueueWaitDuration:        event.Native.WALQueueWaitDuration,
+			MemTableWriteStallDuration:  event.Native.MemTableWriteStallDuration,
+			L0ReadAmpWriteStallDuration: event.Native.L0ReadAmpWriteStallDuration,
+			WALRotationDuration:         event.Native.WALRotationDuration,
+			CommitWaitDuration:          event.Native.CommitWaitDuration,
+		},
 	})
 	o.metrics.RuntimePressure.SetPoolWorkers(dbRuntimeComponent, dbMessageCommitPool, o.workerCount())
 	o.metrics.RuntimePressure.ObserveTaskDuration(dbRuntimeComponent, dbMessageCommitPool, dbMessageCommitQueue, result, event.TotalDuration)
@@ -2812,6 +2825,19 @@ func (o multiChannelObserver) ObserveSendPermissionInflight(delta int) {
 	for _, child := range o {
 		if v, ok := child.(slotproxy.SendPermissionObserver); ok {
 			v.ObserveSendPermissionInflight(delta)
+		}
+	}
+}
+
+func (o channelMetricsObserver) ObserveSendPermissionCohortOwned(kind string, delta int) {
+	if o.metrics != nil {
+		o.metrics.Message.ObserveSendPermissionCohortOwned(kind, delta)
+	}
+}
+func (o multiChannelObserver) ObserveSendPermissionCohortOwned(kind string, delta int) {
+	for _, child := range o {
+		if v, ok := child.(slotproxy.SendPermissionCohortObserver); ok {
+			v.ObserveSendPermissionCohortOwned(kind, delta)
 		}
 	}
 }

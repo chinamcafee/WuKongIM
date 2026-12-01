@@ -17,6 +17,7 @@ type CredentialAuthResult = gatewaytypes.CredentialAuthResult
 const (
 	// SessionValuePeerAddr identifies the physical TCP peer retained for diagnostics.
 	SessionValuePeerAddr            = gatewaytypes.SessionValuePeerAddr
+	SessionValueConnectFingerprint  = gatewaytypes.SessionValueConnectFingerprint
 	SessionValueUID                 = gatewaytypes.SessionValueUID
 	SessionValueDeviceID            = gatewaytypes.SessionValueDeviceID
 	SessionValueDeviceFlag          = gatewaytypes.SessionValueDeviceFlag

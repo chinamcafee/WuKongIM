@@ -1,0 +1,22 @@
+date: 2026-12-01T10:36:59Z
+head: 4c45af40048280c80e3466ec80d83389d0c35efd
+upstream: fbc58b05b05162dcee1b6add2dfe7afc7391532a
+base: 354902caa4b53eb886a7833e6d0a2352110ea005
+
+== go build ./cmd/... ./internal/... ./pkg/... ==
+BUILD_OK
+
+== gofmt -l (changed go files) ==
+(nothing listed above means all formatted)
+
+== go vet ./internal/... ./pkg/... ./cmd/... ==
+VET_OK
+
+== go mod tidy -diff ==
+TIDY_CLEAN
+
+== docs-site: bun run build / test:output / navigation:check / openapi:check ==
+site build: EXIT=0 (453 bounded RSC refresh URLs)
+static output contract passed with 453 bounded RSC refresh URLs
+NAVIGATION.md matches lib/navigation.ts
+verified 110 bilingual OpenAPI pages

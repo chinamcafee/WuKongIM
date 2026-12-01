@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ import (
 	userusecase "github.com/WuKongIM/WuKongIM/internal/usecase/user"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster"
 	"github.com/WuKongIM/WuKongIM/pkg/dataformat"
+	"github.com/WuKongIM/WuKongIM/pkg/db"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	obsmetrics "github.com/WuKongIM/WuKongIM/pkg/metrics"
@@ -104,7 +106,7 @@ type App struct {
 	// channelSubmissions owns bounded gateway routing until ordered completion.
 	channelSubmissions *channelappend.OrderedSubmitter
 	// deferredGatewayMessages is set only for the default, fully wired usecase.
-	deferredGatewayMessages accessgateway.DeferredMessageUsecase
+	deferredGatewayMessages *message.App
 	channelAppendMetadata   *clusterinfra.ChannelAppendMetadataCache
 	// mqtt owns the optional entry and its joined runtime lifecycle.
 	mqtt *mqttProduct
@@ -168,8 +170,12 @@ type App struct {
 	presenceAuthorityClient *clusterinfra.PresenceAuthorityClient
 	online                  *online.Registry
 	presenceDirectory       *authoritypresence.Directory
-	presenceWorker          WorkerRuntime
-	metrics                 *obsmetrics.Registry
+	// presenceRecovery owns bounded recovery work until its real owners join.
+	presenceRecovery interface{ Close(context.Context) error }
+	// reopenPresenceRecovery replaces a drained cohort after startup rollback.
+	reopenPresenceRecovery func()
+	presenceWorker         WorkerRuntime
+	metrics                *obsmetrics.Registry
 	// goroutines is the always-on process supervisor shared by first-party runtimes.
 	goroutines *goruntimeregistry.Registry
 	// goroutineBaseline excludes tasks that predate this App from its shutdown wait.
@@ -184,6 +190,8 @@ type App struct {
 	prometheus WorkerRuntime
 	// diagnostics stores sampled send-path trace events for app-local queries.
 	diagnostics *obsdiagnostics.Store
+	// attemptSummaries is separately enabled and never owns business work.
+	attemptSummaries *obsdiagnostics.AttemptStore
 	// diagnosticsTracking stores dynamic diagnostics sampling rules.
 	diagnosticsTracking *obsdiagnostics.TrackingRules
 	// diagnosticsRestore restores the process-wide sendtrace sink installed by this app.
@@ -236,6 +244,14 @@ type App struct {
 
 // New creates an internal App.
 func New(cfg Config, opts ...Option) (*App, error) {
+	return NewWithContext(context.Background(), cfg, opts...)
+}
+
+// NewWithContext permits startup migration to stop at a durable retry boundary.
+func NewWithContext(ctx context.Context, cfg Config, opts ...Option) (*App, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("startup context is nil")
+	}
 	app := &App{cfg: cfg}
 	constructionOK := false
 	defer func() {
@@ -259,6 +275,16 @@ func New(cfg Config, opts ...Option) (*App, error) {
 	// Inspect freshness before a nested log directory can make the root nonempty.
 	// An injected cluster owns its own data-directory lifecycle.
 	if app.cluster == nil {
+		var lastStage string
+		var lastReport time.Time
+		if err := db.UpgradeFormat1(ctx, clusterCfg.DataDir, clusterCfg.Control.StateDir, func(stage string) {
+			if stage != lastStage || time.Since(lastReport) >= 5*time.Second {
+				fmt.Fprintf(os.Stderr, "wukongim: format 1 -> 2: %s\n", stage)
+				lastStage, lastReport = stage, time.Now()
+			}
+		}); err != nil {
+			return nil, err
+		}
 		if err := dataformat.EnsureFresh(clusterCfg.DataDir, clusterCfg.CreatedBy, clusterCfg.Control.StateDir); err != nil {
 			return nil, err
 		}
@@ -301,7 +327,9 @@ func New(cfg Config, opts ...Option) (*App, error) {
 		return nil, err
 	}
 	conversationReadStore := app.newConversationReadStore()
-	app.wirePresence()
+	if err := app.wirePresence(); err != nil {
+		return nil, err
+	}
 	if err := app.wireBackup(clusterCfg); err != nil {
 		return nil, err
 	}
@@ -819,6 +847,34 @@ type nodeRPCHandlerFunc func(context.Context, []byte) ([]byte, error)
 
 func (f nodeRPCHandlerFunc) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
 	return f(ctx, payload)
+}
+
+// classifiedNodeRPCHandler preserves trusted opcode policy through cluster
+// registration without splitting a mixed service or adding executor capacity.
+type classifiedNodeRPCHandler struct {
+	handle   nodeRPCHandlerFunc
+	readOnly func([]byte) bool
+	// traceOperation is optional header-only observation, independent of readOnly.
+	traceOperation func([]byte) uint8
+}
+
+func (h classifiedNodeRPCHandler) HandleRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	return h.handle(ctx, payload)
+}
+
+// CancelRunningFor only classifies borrowed request bytes; decoding and business
+// validation remain in the entry adapter before any mutation can execute.
+func (h classifiedNodeRPCHandler) CancelRunningFor(payload []byte) bool {
+	return h.readOnly != nil && h.readOnly(payload)
+}
+
+// TraceOperationFor preserves an optional trusted header declaration; nil is
+// unknown and never changes the independent running-cancellation classifier.
+func (h classifiedNodeRPCHandler) TraceOperationFor(payload []byte) uint8 {
+	if h.traceOperation == nil {
+		return 0
+	}
+	return h.traceOperation(payload)
 }
 
 type nodeRPCRegistrar interface {

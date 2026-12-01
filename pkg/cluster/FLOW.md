@@ -14,22 +14,24 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
 - `Node` delegates validated intents; Manager policy, drain safety, DTOs and response shaping stay in `internal`.
 - Typed RPC routes opaque DTOs by registered service; cluster may fence maintenance/ownership but does not absorb delivery or Manager logic. Service 107 reserves exact MQTT owner quiescence for the access/runtime adapter; it never substitutes for Slot ownership.
 - Controller, Slot, Channel, transport and storage stay behind public facades and neutral errors.
-
 ## Main Flows
 1. Node construction records format identity only for fresh directories; startup rechecks
    supported markers before writable runtimes. Lifecycle starts transport and Controller, installs control routes, reconciles
    Slots/Channels and exposes readiness. Default metadata enables its sequence seal
    before Slot construction. Only initial Node.Start permits certified FSM reuse or
    bounded installation with admission closed; live placement and maintenance reloads
-   retain atomic restore. Stop and failed-start rollback release owned proposal/task/status
-   references; Start rebuilds them while preserving injected adapters. Quorum gateways register anew per transport server.
+   retain atomic restore. Stop and failed-start rollback join incoming RPCs, then outbound owners before dependency cleanup; incomplete joins retain the same resources for retry.
+   Start joins retained generations before rebuilding owned references, preserving injected adapters. Quorum gateways register anew per transport server.
 2. Slot proposals and metadata facades resolve one immutable route snapshot,
    expose bounded exact-key UID membership reads and group Channel- or UID-owned
    work by physical Slot, execute locally or forward, and recheck leadership.
-   Person-directory prepare joins UID membership/runtime metadata before publishing directory-ready. MQTT RPC 106 uses fresh Slot barriers and bounded snapshots; read kind 17 retains tombstone-source discovery after the last consumer leaves; kind 18 pins a qualified accounting head/cursor; kind 19 pins channel/member/incarnation evidence. Source/UID routing stays independent of Session routing. ReclaimMQTTSession retains foreground/maintenance gates and routes command 75 by the Session tuple; completion concerns local children only. BuildMQTTReclamationIndex routes command 76 under current logical Slot ownership; kind 23 discovers candidates only after durable coverage completion.
+   Person-directory prepare joins UID membership/runtime metadata before publishing directory-ready. Each source-node group dispatches after its own source admissions complete; unrelated admissions do not hold a ready group. Four origin RPC workers and one bounded admission owner join before return, with serialized aligned callbacks. UID projection and source completion overlap independent physical Slots through bounded proposal waves, joining submitted calls and retaining aligned failures and existing cancellation semantics. The directory projector can consume each completed UID membership group before its wave joins. Membership and Ready calls use the callback context and share ten in-flight Slot proposal credits per projection. MQTT RPC 106 uses fresh Slot barriers and bounded snapshots. A stale-route rejection allows a foreground MQTT point read to repeat once with a fresh route and barrier within the caller's context. Read kind 17 retains tombstone-source discovery after the last consumer leaves; kind 18 pins a qualified accounting head/cursor; kind 19 pins channel/member/incarnation evidence. Source/UID routing stays independent of Session routing. ReclaimMQTTSession retains foreground/maintenance gates and routes command 75 by the Session tuple; completion concerns local children only. BuildMQTTReclamationIndex routes command 76 under current logical Slot ownership; kind 23 discovers candidates only after durable coverage completion.
 3. Channel append resolves or creates Slot-owned runtime metadata, applies it
    monotonically to the selected runtime, and appends locally or forwards to
-   the exact leader. Explicit prepared appends require fresh Slot reads and preserve exact route through RPC 12; ordinary cached dial failure gets one fresh-route retry;
+   the exact leader. Complete metadata application serializes by exact Channel
+   identity; short shard guards never span runtime recovery. Completed ownership
+   drops its key, while same-Channel deadlines and migration yielding remain.
+   Explicit prepared appends require fresh Slot reads and preserve exact route through RPC 12; ordinary cached dial failure gets one fresh-route retry;
    ambiguous sends retain committed-outcome recovery. MQTT source/replay RPCs 93/94
    recheck fresh Slot authority, caller fences and the serving node across gateway swaps.
    RPCs 95–101 bind copying, anchors/retirement, planning, selection and repair to fresh authority; copy/recovery receivers verify their own committed HW before source reads or anchor planning. Lag yields without changing checkpoints. Retirement/retries and anchored plans schedule bounded native propagation to idle voters before final authority checks; hints grant no recovery proof.
@@ -39,10 +41,10 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
    adapter; it grants no Slot/Channel authority or proof on uncertain replies.
    Active repair probes verify follower durability; leaders checkpoint recovered HW and request native tail propagation.
    Fresh placement/fence checks bind optional replay coverage; diagnostics stay observational.
-   Planned transfers and replacement require fresh coverage at cutover and fence clearing.
+   Planned transfers and replacement require fresh coverage at cutover and fence clearing, except the dead-leader completion below, whose failover proves replay.
    Graceful drain applies/probes the fenced source; temporary catch-up yields without Slot writes.
    Failover selects a native leader before requiring replay; dead leaders preempt unpromoted replacement through guarded abort and rescan;
-   promoted tasks stay protected, and failover proof renewal never drains the dead source.
+   promoted (VerifyMembership) tasks never roll back but complete via the ordinary fence clear, then rescan; proof renewal never drains the dead source.
 4. Committed conversation and history reads batch Slot routes and group by exact Leader,
    preserving alignment and item errors. Conversation codec 10 carries UID-owned
    badge floors, excluded internal-position counts, and optional set-unread
@@ -68,6 +70,7 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
    pages transfer without another deep copy; caller isolation remains required.
    Read RPCs preserve typed temporary transport failures from nested authority
    reads using the existing not-ready code; unknown error text stays unknown.
+   Manager observations probe residency without activation; hot tails use recovered HW, cold tails use durable checkpoint HW, and both recheck authority and retention.
 5. `LocalControlSnapshot` exposes the latest Node-applied control state;
    older revisions are ignored before maintenance, placement or task side effects.
    Equal revisions refresh leadership/health; watch events read current state.
@@ -79,42 +82,45 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
 6. Controller-backed management mutations, including Slot leader-transfer task
    creation, preserve semantic CAS errors and task identity through typed RPC;
    task-result RPC carries executor progress and terminal observations.
-
+7. [Presence generations](node_presence_generation.go) use bounded control RPC108; Get/Capabilities retain caller cancellation, while admitted Ensure/Claim stay detached. Unknown requests never acquire read policy. Format-2 roster high water newer than M closes published gates even after membership ABA; a missing stamp cannot publish a fresh committed cut.
+   app binds protocol/boot before advertisement and capability-proved G/M commits; self proof checks configured membership advertisement, which may differ from the listener.
+   Actual Slot F surrounds claims; per-HashSlot retirement closes the proven old G before submit; failed/stale publication cannot reopen it. Fresh Get publishes same-cut G/M; hot checks stay local;
+   rejections keep their sentinels plus a closed `controller.PresenceRejectReason`, carried over RPC108 as `not_ready:<reason>` (older peers read plain not-ready). RPC110 answers the Channel replication capability (protocol 2: authority promises); the Controller leader paces one-way activation from 1s doubling to 30s and stops once active. The applied snapshot latches activation into one atomic flag that Channel replication reads per append.
 ## Invariants and Failure Semantics
 - `pkg/dataformat` owns immutable format/creator metadata; nonempty unregistered
   directories and corrupt or unsupported markers fail before storage opens.
 - Offline generation seals reject incomplete imports and mismatched bootstrap
   configuration before native startup.
 - Event sequence reads route to the Slot leader and include durable projections.
-- Route authority is `(HashSlot, SlotID, LeaderNodeID, LeaderTerm,
-  ConfigEpoch, RouteRevision)` from one immutable publication. Local
-  `AuthorityEpoch` is diagnostic only and never a distributed fence.
+- Routed observations carry `(HashSlot, SlotID, LeaderNodeID, LeaderTerm,
+  ConfigEpoch)` plus diagnostic revision. Receiver-local `AuthorityEpoch` guards
+  observed topology ABA during one fresh SEND read; revision-only updates retain
+  it. Route and epoch share one publication; local epochs never replace committed G.
 - Scalar Slot mapping reads the current foreground table without copying
   placement peers or looking up an unused diagnostic epoch; lifecycle,
   missing-mapping and observed-Leader checks remain the same as full routing.
-- Desired ownership never substitutes for an observed leader. Client and server Will idempotency lookups return local candidates, never committed proof.
-  Missing, stale, incomplete, duplicate, or mismatched authority evidence
-  fails readiness or the foreground operation closed.
+- Desired ownership never substitutes for an observed leader. Client/server Will idempotency lookups return local candidates, never committed proof.
+  Missing, stale, incomplete, duplicate or mismatched authority evidence fails readiness or the foreground operation closed.
 - Slot Raft defaults to a 50 ms local tick, two-tick heartbeat, and 40-tick
   election floor. Heartbeats run every 100 ms and elections start after at
   least two seconds, while proposal replication remains event-driven.
 - Write readiness validates every routed Slot's live leader/term and Channel
   placement on each call. Concurrent noop proposal batches coalesce per node;
   successful write proof is reusable for at most two seconds from proposal start
-  under unchanged route revision, mapping and leaders/terms. Maintenance,
-  restart and observed readiness failures invalidate proof. Reuse does not renew
-  the proof window or the Channel data-plane lease; Propose-only overrides
+  under unchanged mapping, replicas, config, leaders/terms and local ABA epochs;
+  unrelated logical revisions do not revoke proof. Incomplete publication,
+  maintenance, restart and observed readiness failures invalidate proof. Reuse does not renew the proof window or the Channel data-plane lease; Propose-only overrides
   without live Slot status evidence always perform their writes.
-- The data-plane lease expires when the node cannot publish healthy readiness;
-  local Channel leaders then reject new writes without discarding admitted work.
-- Slot and Channel metadata are authoritative at their current owners. Caches,
-  hints, compatibility codecs, and local replicas cannot roll back a newer
-  generation or make migration decisions from stale state.
+- When healthy readiness cannot be published, the data-plane lease expires; local Channel leaders reject new writes without discarding admitted work.
+- Slot and Channel metadata are authoritative at their current owners. Caches, hints, codecs and local replicas cannot roll back newer generations or drive migration from stale state.
+  The Channel append cache retains reloadable floors under a 32,768-entry and 16 MiB accounting bound. Authority reads and runtime applies pin their exact Channel across publication. Idle floors are evicted in least-recent-use order. A missing floor after eviction is rebuilt from authority, and delayed results cannot cross a newer invalidated floor. A reloadable row that individually exceeds the budget retains its payload outside the byte accounting only while pinned and requires a fresh read on the next miss. Slot embeddings opt in to wide identity eviction only after all eligible Slot owners can serve it. Sources or identities outside the supported fresh Slot read keep their existing floors and are outside this accounting bound. Matching replica and ISR rosters share one array.
 - Runtime-meta creation uses one supervised owner per logical Slot: duplicate
   identities coalesce, unique work is bounded and canonical-sorted, placement
   comes from one current revision; every create rereads committed versions, including
-  wholly successful batches. Uncertain proposals retry only authoritatively missing rows.
-- Ordinary UID membership upserts coalesce one immutable route publication into physical-Slot proposals with 128-row/256-KiB/64-KiB-UID limits and at most eight supervised workers. Byte-heavy groups split before submission; admitted work joins after cancellation. Directory-ready cannot hide missing UID membership or append runtime metadata.
+  wholly successful batches. First group SENDs and their followers share the hot
+  latency domain, so collection is capped at 20 ms. Uncertain proposals retry only authoritatively missing rows.
+- Ordinary UID membership upserts coalesce one immutable route publication into physical-Slot proposals with 128-row/256-KiB/64-KiB-UID limits and at most eight supervised workers. Byte-heavy groups split before submission; admitted work joins after cancellation. Directory-ready cannot hide missing UID membership or append runtime metadata. Person-directory preparation RPC 109 routes cold tasks to their source leaders, accepts at most 64 identities/256 KiB with eight executions, at most 32 retained receiver requests sharing the four-second queue/execution budget, and four origin workers per wave, and dispatches exact durable tasks to the app projector. A fresh authoritative Ready/runtime snapshot must match the dispatched generation after projection and returns its immutable append fence; route changes and older peers fail retryably before append. No task tail is recaptured while Pending. Periodic scans still recover lost work.
+- Direct person preparation captures an already-completed task's generation from a storage snapshot, bypassing a possibly older Channel cache row after task deletion. This preliminary observation never substitutes for the final fresh Slot Ready/runtime proof.
 - Lifecycle, fanout, retries, scans, repairs, tasks and diagnostics stay bounded.
   Repair scans rotate Slots with row cursors under tick/task budgets. Slot
   leadership loss drops its cursor; newly unavailable nodes restart owned Slot
@@ -126,24 +132,19 @@ summary: Composes Controller state, Slot Multi-Raft metadata, typed node RPC, ro
 - Maintenance closes business admission before storage replacement and keeps
   only explicitly allowed restore RPC available. Backup and restore retain
   cluster routing and exact authority fences.
-- Node RPC negotiates budget/cancel support through a reserved wire-v1 service;
-  explicit unsupported peers retain v1. Queued work expires under caller budgets
-  or a five-second limit. Execution defaults to 30 seconds (one minute for
-  Operations MCP, five minutes for repository probes, 48 hours for backup/restore).
-  Read-only handlers may follow caller cancellation; started mutations execute
+- Node RPC negotiates budget/cancel via a reserved wire-v1 service; explicit unsupported peers retain v1.
+  Client completion uses one request-owned original-deadline decision; delayed waiters retain timely committed responses, while true expiry remains failed. Queued work expires under caller budgets or five seconds. Execution defaults to 30 seconds
+  (one minute for Operations MCP, five minutes for repository probes, 48 hours for backup/restore).
+  Trusted mixed-service opcode policies preserve read cancellation through Node registration; started mutations execute
   independently. Ready frames batch without an idle coalescing delay.
+- Default-off RPC phase tracing negotiates a connection-generation token before setting a sampled RequestID bit. Trusted registration may classify a fixed operation scalar only for admitted server observations before enqueue; transport retains opaque declarations without business decoding or execution/cancellation changes, and missing observations remain unknown.
+  Both endpoints retain bounded local intervals through the existing observer drain. Selected bound server declarations may retain 16 atomic dispatch points with explicit unknowns and a separate planned queue deadline; concurrent points are not totally ordered. The same runtime enablement controls optional Slot barrier subphases; no separate operator setting or global switch changes the unsampled Ready path.
+  Explicit unsupported peers keep original business frames; other negotiation failures stop dispatch.
+  Observation values never transfer caller cancellation to started mutations. A separate local append observer times actual metadata resolve/apply and the enclosing runtime append, including its nested reserve/submit/future phases; shared owners retain aligned outcomes, remote forwarding invents no local work, and no observer is added to the wire.
 - Routed committed and persisted history and conversation heads hydrate latest payload replacements through Slot authority. Explicit original committed reads omit edits but retain Leader/HW/retention fences for retry proof. Cross-channel chunks preserve batching above 200 recents; replacement growth respects page budgets and continuation. Matching skips empty pages, scans at most eight updates directly, and indexes larger pages without copying payload-bearing structs. The request-scoped Slot ReadIndex/apply barrier is separate from readiness proof reuse; serving edit proposals check the restore content epoch, including forwarded commands. Local log/backup reads remain immutable.
-
-Aggregate MQTT capacity uses one hash-Slot escrow row and immutable Controller storage rosters, including joining/leaving data nodes. Startup debt must be registered on every required node before growth. The existing periodic health owner reports health first, then maintains/refunds capacity with a separate bounded context and nonwaiting restore/apply ownership; no per-Channel task is added.
-
-- Send-permission routing projects one immutable authority publication into node-batched Slot queries with caller cancellation. Every group holds foreground/maintenance admission through a fresh Slot barrier, pinned metadata snapshot and final authority check. The node does not evaluate send-ban business rules.
-
-
+Aggregate MQTT capacity uses one hash-Slot escrow row and immutable Controller storage rosters, including joining/leaving data nodes. Startup debt must be registered on every required node before growth. Each write-readiness probe registers its node's reconstructed debt under nonwaiting restore/apply ownership before product admission, independently of free capacity or other nodes' completion. The existing periodic health owner reports health first, then maintains/refunds capacity with a separate bounded context and nonwaiting restore/apply ownership; no per-Channel task is added.
+- Send-permission routing seals bounded concurrent caller batches before one immutable authority publication and node-batched Slot queries. Every group holds admission through a fresh Slot barrier, pinned snapshot and final authority check. Stop/rollback joins transport owners before ingress batches and metadata/storage; business evaluation stays in the usecase.
 ## Read First
 - [Public API](api.go), [Node ownership](node.go), [Lifecycle](node_lifecycle.go), [Routing](routing/router.go), [Channels](channels/service.go)
-
 ## Update Triggers
-
-Update for lifecycle, readiness, ownership, route/authority, typed RPC or maintenance/backup changes.
-
-Channel codec 13 retains publication metadata and the business Topic field; fenced append codec 14 retains both route proofs and Topic. Upstream codecs 11/12 remain explicitly decodable. Presence operation kinds 9/10 retain credential fences/action acknowledgement; upstream owner reads use 11/12. Deploy this merge with matched cluster binaries because the two development branches reused wire/FSM identifiers.
+Update for lifecycle, readiness, ownership, route/authority, typed RPC or maintenance/backup changes. Channel codec 13 retains publication metadata and the business Topic field; fenced append codec 14 retains both route proofs and Topic. Upstream codecs 11/12 remain explicitly decodable. Presence operation kinds 9/10 retain credential fences/action acknowledgement; upstream owner reads use 11/12. Deploy this merge with matched cluster binaries because the two development branches reused wire/FSM identifiers.

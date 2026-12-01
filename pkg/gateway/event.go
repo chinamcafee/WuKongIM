@@ -4,6 +4,8 @@ import gatewaytypes "github.com/WuKongIM/WuKongIM/pkg/gateway/types"
 
 type Handler = gatewaytypes.Handler
 type SendBatchItem = gatewaytypes.SendBatchItem
+type SendOrderKey = gatewaytypes.SendOrderKey
+type SendOrderKeyer = gatewaytypes.SendOrderKeyer
 type SendBatchHandler = gatewaytypes.SendBatchHandler
 type SessionActivator = gatewaytypes.SessionActivator
 type SessionActivationRollbacker = gatewaytypes.SessionActivationRollbacker
@@ -19,6 +21,7 @@ type TransportWriteObserver = gatewaytypes.TransportWriteObserver
 type ConnectionEvent = gatewaytypes.ConnectionEvent
 type AuthEvent = gatewaytypes.AuthEvent
 type AuthFailureClassifier = gatewaytypes.AuthFailureClassifier
+type AuthFailureLogFields = gatewaytypes.AuthFailureLogFields
 type FrameEvent = gatewaytypes.FrameEvent
 type FrameHandleEvent = gatewaytypes.FrameHandleEvent
 type SessionErrorEvent = gatewaytypes.SessionErrorEvent

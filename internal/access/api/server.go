@@ -322,6 +322,8 @@ type Options struct {
 	DebugCluster func(context.Context) (any, error)
 	// Diagnostics reads the node-local diagnostics store for debug query endpoints.
 	Diagnostics DiagnosticsReader
+	// SendAttempts is the independently enabled bounded invocation reader.
+	SendAttempts SendAttemptReader
 	// GoroutineSnapshot returns the current goroutine registry snapshot. Nil disables the endpoint.
 	GoroutineSnapshot func() any
 	// Logger records HTTP API failures that are not otherwise visible to callers.
@@ -377,6 +379,7 @@ type Server struct {
 	internalCredentialMaxBatchSize int
 	internalCredentialNonces       *credentialNonceCache
 	deviceCredentials              DeviceCredentialUsecase
+	sendAttempts                   SendAttemptReader
 }
 
 // New creates a minimal internal API server.
@@ -436,6 +439,7 @@ func New(opts Options) *Server {
 		internalCredentialReplayWindow: opts.InternalCredentialReplayWindow,
 		internalCredentialMaxBatchSize: opts.InternalCredentialMaxBatchSize,
 		deviceCredentials:              opts.DeviceCredentials,
+		sendAttempts:                   opts.SendAttempts,
 	}
 	if s.internalCredentialReplayWindow <= 0 {
 		s.internalCredentialReplayWindow = 5 * time.Minute
@@ -606,6 +610,7 @@ func (s *Server) registerRoutes() {
 		s.engine.Any("/metrics", s.handleMetrics)
 	}
 	if s.debugAPIEnabled {
+		s.engine.POST("/debug/diagnostics/send-attempts/query", s.handleSendAttemptQuery)
 		s.registerPProfRoutes()
 		if s.debugConfig != nil {
 			s.engine.GET("/debug/config", s.handleDebugConfig)

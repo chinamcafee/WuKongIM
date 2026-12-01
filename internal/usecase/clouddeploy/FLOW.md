@@ -46,6 +46,11 @@ non-secret Lease inventory and has no provider lifecycle authority.
 - Public Manager and Demo share temporary Basic Authentication; Manager keeps
   its own read-only login. Only safe GET/HEAD may retry upstreams; writes and
   WebSockets disable retries and connection reuse.
+- Process metrics publish a complete snapshot atomically. Only a successful
+  systemd observation of a stopped or absent service reports it down. The
+  kernel start time fences resource reads while the process remains live.
+  Unverified process state keeps the prior complete file and timestamp, so
+  the existing host-metrics freshness limit still applies.
 - Formal execution is one native process across soak, capacity, and recovery;
   it never restarts services/workers, clears data, or splices process lifetimes.
 - Direct repair may pass one validated process-duration override only to the
@@ -59,8 +64,10 @@ non-secret Lease inventory and has no provider lifecycle authority.
 - SSH activation records first-use host keys in one private Lease-scoped file,
   retains that file across repair generations, and never reads or mutates the
   operator's global user known-hosts file.
-- Five-second cost and expiry guards enforce the immutable stage's admitted CNY
-  1,350 operational stop and CNY 1,500 hard limit. Direct repair preserves the
+- Five-second cost and expiry guards enforce the immutable stage's admitted
+  limits: CNY 1,350 stop / CNY 1,500 hard by default, or a lower positive stop
+  with the same CNY 150 reserve. Deployment digests bind the exact Lease budget;
+  the product-source `wkcli` must support the admitted envelope. Direct repair preserves the
   exact admitted Lease budget: CNY 300/250 by default or an explicit whole-CNY
   hard limit through CNY 1,500 with a CNY 20 operational reserve.
 - A control repair may redeploy only the same Lease, source, bundle, and sealed

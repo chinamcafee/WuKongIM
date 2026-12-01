@@ -81,7 +81,7 @@ For task-oriented field discovery, start with [Common Configurations](/en/server
 | `cluster.node_health_report_interval` | `WK_CLUSTER_NODE_HEALTH_REPORT_INTERVAL` | `duration` | Interval for reporting compact node health to Controller; defaults to `5s` and must be positive. |
 | `cluster.node_health_report_ttl` | `WK_CLUSTER_NODE_HEALTH_REPORT_TTL` | `duration` | How long Controller trusts the latest node-health report; defaults to `30s` and cannot be shorter than the report interval. |
 | `cluster.commit_coordinator_sync` | `WK_CLUSTER_COMMIT_COORDINATOR_SYNC` | `bool` | Durable-commit compatibility switch; omitted is equivalent to `true`, and an explicit value must also be `true` because WuKongIM does not allow durable sync to be disabled. |
-| `cluster.commit_coordinator_flush_window` | `WK_CLUSTER_COMMIT_COORDINATOR_FLUSH_WINDOW` | `duration` | Maximum delay for grouping adjacent Channel durable commits; defaults to `500us`, and an explicit value must be positive. |
+| `cluster.commit_coordinator_flush_window` | `WK_CLUSTER_COMMIT_COORDINATOR_FLUSH_WINDOW` | `duration` | Maximum time to wait for additional Channel durable commit requests. After expiry, one bounded snapshot of already queued requests may join the same commit, subject to the batch limits. Defaults to `500us`; an explicit value must be positive. |
 | `cluster.commit_coordinator_max_requests` | `WK_CLUSTER_COMMIT_COORDINATOR_MAX_REQUESTS` | `int` | Maximum logical requests grouped into one physical commit; `0` applies no request-count limit. |
 | `cluster.commit_coordinator_max_records` | `WK_CLUSTER_COMMIT_COORDINATOR_MAX_RECORDS` | `int` | Maximum message records grouped into one physical commit; `0` applies no record-count limit. |
 | `cluster.commit_coordinator_max_bytes` | `WK_CLUSTER_COMMIT_COORDINATOR_MAX_BYTES` | `int` | Maximum approximate payload bytes grouped into one physical commit; `0` applies no byte limit. |
@@ -126,7 +126,7 @@ When the corresponding `api.external_*` is omitted, default external `/route` an
 | TOML | Environment | Type | Description |
 | --- | --- | --- | --- |
 | `manager.listen_addr` | `WK_MANAGER_LISTEN_ADDR` | `string` | Listener for the Manager administration service; an empty value disables Manager. |
-| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | Requires JWT login authentication for Manager routes; disabled when omitted. With `false`, Manager routes require no JWT, so do not expose an unauthenticated service to untrusted networks. |
+| `manager.auth_on` | `WK_MANAGER_AUTH_ON` | `bool` | Enables the management API and JWT login. When omitted or false, the Manager browser shows setup instructions and only GET /manager/auth-status is available. |
 | `manager.jwt_secret` | `WK_MANAGER_JWT_SECRET` | `string` | Secret used to sign and verify Manager JWTs; required when Manager is listening with authentication enabled. Redacted in startup snapshots and diagnostics. |
 | `manager.jwt_issuer` | `WK_MANAGER_JWT_ISSUER` | `string` | Issuer written to the Manager JWT `iss` claim. |
 | `manager.jwt_expire` | `WK_MANAGER_JWT_EXPIRE` | `duration` | Manager JWT lifetime; when Manager is listening with authentication enabled, omitted or explicit `0` uses `24h`, while a negative value fails startup. |
@@ -175,6 +175,8 @@ When the corresponding `api.external_*` is omitted, default external `/route` an
 | TOML | Environment | Type | Description |
 | --- | --- | --- | --- |
 | `diagnostics.enable` | `WK_DIAGNOSTICS_ENABLE` | `bool` | Captures bounded node-local diagnostic events; enabled when omitted. |
+| `diagnostics.attempt_link_enable` | `WK_DIAGNOSTICS_ATTEMPT_LINK_ENABLE` | `bool` | Opt in to 65536 anonymous SEND invocation summaries and two fixed indexes per node; defaults to `false` and requires `diagnostics.enable`. Adds diagnostic CPU/memory work for a bounded read-only query with a configured bearer; candidates do not prove generic request uniqueness. |
+| `diagnostics.rpc_sample_every` | `WK_DIAGNOSTICS_RPC_SAMPLE_EVERY` | `int` | Captures bounded phase samples every N RPCs; defaults to `0` (off), accepts `0` through `4294967295`, and requires `diagnostics.enable`. Sampled requests negotiate connection support; negotiation failure prevents that request from dispatching, while an explicit unsupported response uses an ordinary RPC. |
 | `diagnostics.buffer_size` | `WK_DIAGNOSTICS_BUFFER_SIZE` | `int` | Maximum diagnostic events retained in memory; `0` uses `50000`. |
 | `diagnostics.sample_rate` | `WK_DIAGNOSTICS_SAMPLE_RATE` | `float` | Baseline keep probability for successful diagnostic events, from `0` to `1`; omitted uses `0.01`. |
 | `diagnostics.slow_threshold_ms` | `WK_DIAGNOSTICS_SLOW_THRESHOLD_MS` | `int` | Duration threshold for keeping successful slow events, in milliseconds; omitted or `0` uses `500`. |

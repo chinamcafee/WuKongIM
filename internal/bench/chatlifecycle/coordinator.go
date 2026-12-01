@@ -120,6 +120,11 @@ type CoordinatorResult struct {
 	Code    CoordinatorCode
 	// GrantFailure retains the bounded grant-stage reason when a grant round fails.
 	GrantFailure CoordinatorGrantFailureCode
+	// GrantTickFailure copies only the already rejected clock boundary.
+	GrantTickFailure CoordinatorGrantTickFailure
+	// GrantFailures retains only the terminal attempt of each failed worker;
+	// it is a local diagnostic, not a native report or worker wire extension.
+	GrantFailures CoordinatorGrantFailures
 	// ObserverCode retains the bounded terminal observer reason when Code is observer.
 	ObserverCode ObserverCode
 	// Preflight retains the bounded admission reason without raw errors or credentials.
@@ -131,6 +136,9 @@ type CoordinatorResult struct {
 	// WorkerFailure retains the lowest-ID classified worker failure observed by
 	// a failed grant round. An empty RuntimeCode means no classification was available.
 	WorkerFailure CoordinatorWorkerFailure
+	// FinalizationFailure retains the rejecting stage and prior observations;
+	// it never substitutes for a valid final report or changes the outcome.
+	FinalizationFailure FinalizationFailure
 	// Continuation is an in-memory, process-local handoff available only after
 	// a passing formal Soak boundary. It is never report or restart state.
 	Continuation *CoordinatorContinuation
@@ -227,14 +235,17 @@ type CoordinatorEvidenceCut struct {
 }
 
 // CoordinatorFinalCut is emitted after the bounded stop round. Decision is the
-// terminal outcome frozen by the preceding terminal evidence cut.
+// terminal outcome frozen by the preceding terminal evidence cut, or a harness
+// failure when a natural terminal checkpoint could not qualify.
 type CoordinatorFinalCut struct {
-	Start          CoordinatorRunStart
-	At             time.Time
-	Decision       CoordinatorOutcome
-	Prepare        []WorkerSnapshot
-	FinalSnapshots []WorkerSnapshot
-	Capacity       CapacitySnapshot
+	Start    CoordinatorRunStart
+	At       time.Time
+	Decision CoordinatorOutcome
+	// CheckpointFailed allows a natural rehearsal to report complete Stop evidence without a qualified cut.
+	CheckpointFailed bool
+	Prepare          []WorkerSnapshot
+	FinalSnapshots   []WorkerSnapshot
+	Capacity         CapacitySnapshot
 	// Continuous marks the hour-72 formal boundary. Workers remain running on
 	// the same fence, and the owning formal-chain process must immediately
 	// continue into capacity rather than treating this cut as resumable state.
@@ -652,13 +663,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 		}
 	}
 	preserveObservation := false
-	finishObservationForCutoff := func() {
-		if c.keepWorkersRunningOnSuccess {
-			preserveObservation = true
-			return
-		}
-		observation = joinObservation()
-	}
 	completeParentCancellation := func() CoordinatorResult {
 		reason := lockCoordinatorTerminationReason(ctx, CoordinatorCodeStopped, coordinatorRoundParentCanceled)
 		observation = joinObservation()
@@ -728,11 +732,12 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 		return result
 	}
 	result.Grant = grant
-	if grantDisposition, workerFailure := c.deliverGrant(
+	if grantDisposition, workerFailure, grantFailures := c.deliverGrant(
 		observationContext, assignments, grantPlan.request(fence, grant), c.roundTimeout,
 	); grantDisposition != coordinatorRoundSucceeded {
 		result.GrantFailure = CoordinatorGrantFailureDelivery
 		result.WorkerFailure = workerFailure
+		result.GrantFailures = grantFailures
 		reason := lockCoordinatorTerminationReason(ctx, CoordinatorCodeGrant, grantDisposition)
 		joinFailureObservation()
 		result.Outcome, result.Code = coordinatorConcurrentFailure(observation, reason)
@@ -795,6 +800,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 		now := c.clock.Now()
 		if !validCoordinatorGrantTick(now, tickAt, lastGrantTickAt, haveGrantTick) {
 			result.GrantFailure = CoordinatorGrantFailureTick
+			result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "scheduled_grant")
 			return coordinatorRoundStageFailed
 		}
 		if capacityRateReady > 0 && tickAt.After(capacityRateReadyAt) {
@@ -811,10 +817,11 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 			result.GrantFailure = CoordinatorGrantFailurePlan
 			return coordinatorRoundStageFailed
 		}
-		if disposition, workerFailure := c.deliverGrant(
+		if disposition, workerFailure, grantFailures := c.deliverGrant(
 			observationContext, assignments, grantPlan.request(fence, grant), coordinatorGrantCadence,
 		); disposition != coordinatorRoundSucceeded {
 			result.GrantFailure = CoordinatorGrantFailureDelivery
+			result.GrantFailures = grantFailures
 			if workerFailure.RuntimeCode != "" {
 				result.WorkerFailure = workerFailure
 			}
@@ -877,6 +884,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				now := c.clock.Now()
 				if tickAt.IsZero() || tickAt.After(now) {
 					result.GrantFailure = CoordinatorGrantFailureTick
+					result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "pending_status")
 					return joinAfterGrantFailure(coordinatorRoundStageFailed)
 				}
 				if !tickAt.Before(observationDeadline) {
@@ -894,6 +902,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 	}
 	cutoffOwned := false
 	stopRequested := false
+	rehearsalStopsWorkers := cfg.Stage == StageRehearsal && !c.keepWorkersRunningOnSuccess
 	failureCode := CoordinatorCode("")
 	failureDisposition := coordinatorRoundStageFailed
 	var failureReason coordinatorTerminationReason
@@ -1112,6 +1121,10 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 					now = c.clock.Now()
 					if tickAt.IsZero() || tickAt.After(now) || tickAt.After(snapshot.PhaseEnd) {
 						result.GrantFailure = CoordinatorGrantFailureTick
+						result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "capacity_phase_end")
+						if !tickAt.IsZero() && !tickAt.After(now) {
+							result.GrantTickFailure.Reason = "phase_end"
+						}
 						failureCode = CoordinatorCodeGrant
 						goto observationFailure
 					}
@@ -1241,6 +1254,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 					now = c.clock.Now()
 					if tickAt.IsZero() || tickAt.After(now) {
 						result.GrantFailure = CoordinatorGrantFailureTick
+						result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "capacity_status_poll")
 						failureCode = CoordinatorCodeGrant
 						goto observationFailure
 					}
@@ -1319,7 +1333,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				}
 				if hook.decision != "" {
 					hookPrepareSnapshots, hookTerminalDecision = hook.snapshots, hook.decision
-					finishObservationForCutoff()
 					cutoffOwned = true
 					goto observationComplete
 				}
@@ -1329,6 +1342,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				now = c.clock.Now()
 				if tickAt.IsZero() || tickAt.After(now) {
 					result.GrantFailure = CoordinatorGrantFailureTick
+					result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "cutoff_poll")
 					failureCode = CoordinatorCodeGrant
 					goto observationFailure
 				}
@@ -1347,7 +1361,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				failureCode = CoordinatorCodeGrant
 				goto observationFailure
 			}
-			finishObservationForCutoff()
 			cutoffOwned = true
 			goto observationComplete
 		}
@@ -1383,7 +1396,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 			}
 			if hook.decision != "" {
 				hookPrepareSnapshots, hookTerminalDecision = hook.snapshots, hook.decision
-				finishObservationForCutoff()
 				cutoffOwned = true
 				goto observationComplete
 			}
@@ -1398,6 +1410,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				now = c.clock.Now()
 				if tickAt.IsZero() || tickAt.After(now) {
 					result.GrantFailure = CoordinatorGrantFailureTick
+					result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "status_poll")
 					failureCode = CoordinatorCodeGrant
 					goto observationFailure
 				}
@@ -1420,7 +1433,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 					failureCode = CoordinatorCodeGrant
 					goto observationFailure
 				}
-				finishObservationForCutoff()
 				cutoffOwned = true
 				goto observationComplete
 			}
@@ -1444,9 +1456,30 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 				goto observationFailure
 			}
 			if c.hooks != nil {
+				// A hook that already finished is not an overlapping round: select
+				// may deliver this status tick before its ready result. Collect it
+				// exactly as the hookResults case does; only a hook still running
+				// fails the checkpoint.
 				if hookResults != nil {
-					failureCode, failureDisposition = CoordinatorCodeCheckpoint, coordinatorRoundStageFailed
-					goto observationFailure
+					select {
+					case hook := <-hookResults:
+						hookResults = nil
+						if hook.disposition != coordinatorRoundSucceeded {
+							failureCode, failureDisposition = CoordinatorCodeCheckpoint, hook.disposition
+							goto observationFailure
+						}
+						if hook.kind == CoordinatorCutQualification {
+							qualificationCaptured = true
+						}
+						if hook.decision != "" {
+							hookPrepareSnapshots, hookTerminalDecision = hook.snapshots, hook.decision
+							cutoffOwned = true
+							goto observationComplete
+						}
+					default:
+						failureCode, failureDisposition = CoordinatorCodeCheckpoint, coordinatorRoundStageFailed
+						goto observationFailure
+					}
 				}
 				kind := CoordinatorCutPeriodic
 				if !qualificationCaptured && !statusTickAt.Before(grantBarrierAt.Add(cfg.Thresholds.Timeline.Checkpoint)) {
@@ -1465,6 +1498,7 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 			if !now.Before(observationDeadline) && !tickAt.Before(observationDeadline) {
 				if tickAt.IsZero() || tickAt.After(now) {
 					result.GrantFailure = CoordinatorGrantFailureTick
+					result.GrantTickFailure = coordinatorGrantTickFailure(now, tickAt, lastGrantTickAt, haveGrantTick, "cutoff_wait")
 					failureCode = CoordinatorCodeGrant
 					goto observationFailure
 				}
@@ -1473,7 +1507,6 @@ func (c *Coordinator) Run(ctx context.Context, cfg Config) (result CoordinatorRe
 					failureCode = CoordinatorCodeGrant
 					goto observationFailure
 				}
-				finishObservationForCutoff()
 				cutoffOwned = true
 				goto observationComplete
 			}
@@ -1499,6 +1532,11 @@ observationFailure:
 		joinCapacityAsync()
 	}
 	result.Outcome, result.Code = coordinatorConcurrentFailure(observation, failureReason)
+	if rehearsalStopsWorkers && !stopRequested && result.Outcome == CoordinatorHarnessInvalid &&
+		result.Code == CoordinatorCodeCheckpoint && !c.clock.Now().Before(observationDeadline) &&
+		!grantCoverageMissing(observationDeadline) {
+		return c.finishFailedTerminalCheckpoint(result, runStart, assigned)
+	}
 	c.stopAfterFailure(fence, attempted)
 	return result
 
@@ -1506,9 +1544,8 @@ observationComplete:
 	if hookResults != nil {
 		hook := joinHookAsync()
 		if hook.disposition != coordinatorRoundSucceeded {
-			c.stopAfterFailure(fence, attempted)
-			result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeCheckpoint
-			return result
+			failureCode, failureDisposition = CoordinatorCodeCheckpoint, hook.disposition
+			goto observationFailure
 		}
 		if hook.kind == CoordinatorCutQualification {
 			qualificationCaptured = true
@@ -1521,11 +1558,14 @@ observationComplete:
 		cancelObservation()
 		joinCapacityAsync()
 	}
-	if stopRequested && !observationJoined {
-		// The observer context also owns any periodic checkpoint already in
-		// flight. Join that checkpoint above before canceling observation, then
-		// take the distinct stop-request terminal cut below.
-		observation = joinObservation()
+	if cutoffOwned && !observationJoined {
+		// The observer context also owns any in-flight checkpoint. Join the
+		// checkpoint above before canceling observation at either cutoff.
+		if !stopRequested && c.keepWorkersRunningOnSuccess {
+			preserveObservation = true
+		} else {
+			observation = joinObservation()
+		}
 	}
 	preservedObservationEnded := false
 	if preserveObservation {
@@ -1573,10 +1613,19 @@ observationComplete:
 	}
 	checkpoint := hookPrepareSnapshots
 	terminalDecision := hookTerminalDecision
+	endingRehearsal := rehearsalStopsWorkers && !stopRequested && !c.clock.Now().Before(observationDeadline) &&
+		!grantCoverageMissing(observationDeadline)
 	if len(checkpoint) == 0 {
 		var disposition coordinatorRoundDisposition
-		checkpoint, disposition = c.checkpointRoundWithTimeout(ctx, assignments, fence, terminalRoundTimeout)
+		if endingRehearsal {
+			checkpoint, disposition = c.prepareRehearsalTerminal(ctx, assignments, fence, terminalRoundTimeout)
+		} else {
+			checkpoint, disposition = c.checkpointRoundWithTimeout(ctx, assignments, WorkerCheckpointRequest{WorkerFence: fence}, terminalRoundTimeout)
+		}
 		if disposition != coordinatorRoundSucceeded {
+			if endingRehearsal && disposition != coordinatorRoundParentCanceled {
+				return c.finishFailedTerminalCheckpoint(result, runStart, assigned)
+			}
 			c.stopAfterFailure(fence, attempted)
 			if disposition == coordinatorRoundParentCanceled {
 				result.Outcome, result.Code = CoordinatorStopped, CoordinatorCodeStopped
@@ -1590,7 +1639,7 @@ observationComplete:
 		// become a successful completion; preserve its current fenced snapshot
 		// and finish within the cleanup budget instead of waiting for a
 		// transient all-online instant that may never occur under steady churn.
-		if !stopRequested && terminalSnapshotsNeedTrafficRecovery(checkpoint) {
+		if !endingRehearsal && !stopRequested && terminalSnapshotsNeedTrafficRecovery(checkpoint) {
 			statuses, statusDisposition := c.statusRoundWithin(ctx, assignments, terminalRoundTimeout)
 			if statusDisposition != coordinatorRoundSucceeded {
 				c.stopAfterFailure(fence, attempted)
@@ -1608,11 +1657,11 @@ observationComplete:
 				}
 			}
 			checkpoint, disposition = c.checkpointRoundWithTimeout(
-				ctx, assignments, fence, terminalRoundTimeout,
+				ctx, assignments, WorkerCheckpointRequest{WorkerFence: fence}, terminalRoundTimeout,
 			)
 			if disposition == coordinatorRoundSucceeded && terminalSnapshotsNeedTrafficRecovery(checkpoint) {
 				checkpoint, disposition = c.waitForTerminalSnapshotsReady(
-					ctx, assignments, fence, checkpoint, terminalRoundTimeout,
+					ctx, assignments, fence, checkpoint, c.clock.Now().Add(terminalRoundTimeout),
 				)
 			}
 			if disposition != coordinatorRoundSucceeded {
@@ -1639,6 +1688,9 @@ observationComplete:
 			cancelHook()
 			if hookErr != nil || (decision != CoordinatorCompleted && decision != CoordinatorProductFailure &&
 				decision != CoordinatorHarnessInvalid && decision != CoordinatorInfrastructureFailure && decision != CoordinatorStopped) {
+				if endingRehearsal && ctx.Err() == nil {
+					return c.finishFailedTerminalCheckpoint(result, runStart, assigned)
+				}
 				c.stopAfterFailure(fence, attempted)
 				result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeCheckpoint
 				return result
@@ -1657,6 +1709,9 @@ observationComplete:
 	prepareSnapshots := checkpoint
 	preparedAggregate, err := aggregator.Aggregate(checkpoint)
 	if err != nil {
+		if endingRehearsal && ctx.Err() == nil {
+			return c.finishFailedTerminalCheckpoint(result, runStart, assigned)
+		}
 		c.stopAfterFailure(fence, attempted)
 		result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeCheckpoint
 		return result
@@ -1671,7 +1726,7 @@ observationComplete:
 			cancelHook()
 			if hookErr != nil {
 				c.stopAfterFailure(fence, attempted)
-				result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeFinalize
+				result.failFinalization(hookErr, terminalDecision, "controller_unknown", "invalid")
 				return result
 			}
 		}
@@ -1684,26 +1739,16 @@ observationComplete:
 		result.Outcome, result.Code, result.Snapshot = CoordinatorCompleted, CoordinatorCodeCompleted, preparedAggregate
 		return result
 	}
-	final, err := c.stopAssignedSnapshots(fence, assigned)
+	final, err := c.finalizeStoppedWorkers(assigned, CoordinatorFinalCut{
+		Start: runStart, Decision: terminalDecision, Prepare: prepareSnapshots, Capacity: result.Capacity,
+	})
 	if err != nil {
-		result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeFinalize
+		result.failFinalization(err, terminalDecision, "controller_unknown", "invalid")
 		return result
-	}
-	if c.hooks != nil {
-		hookContext, cancelHook := context.WithTimeout(context.Background(), c.cleanupTimeout)
-		hookErr := c.hooks.Finalize(hookContext, CoordinatorFinalCut{
-			Start: runStart, At: c.clock.Now(), Decision: terminalDecision,
-			Prepare: prepareSnapshots, FinalSnapshots: final, Capacity: result.Capacity,
-		})
-		cancelHook()
-		if hookErr != nil {
-			result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeFinalize
-			return result
-		}
 	}
 	aggregated, err := aggregator.Aggregate(final)
 	if err != nil {
-		result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeFinalize
+		result.failFinalization(err, terminalDecision, "snapshot_aggregate", string(productionControllerSnapshotFailureReason(err)))
 		return result
 	}
 	result.Outcome, result.Snapshot = terminalDecision, aggregated
@@ -1716,6 +1761,51 @@ observationComplete:
 		result.Code = CoordinatorCodeObserver
 	}
 	return result
+}
+
+// finishFailedTerminalCheckpoint keeps the original failure while collecting the
+// exact stopped workers for a final failure report. The cleanup deadline cannot
+// qualify the expired readiness window.
+func (c *Coordinator) finishFailedTerminalCheckpoint(
+	result CoordinatorResult,
+	start CoordinatorRunStart,
+	assigned [coordinatorWorkerCount]bool,
+) CoordinatorResult {
+	_, err := c.finalizeStoppedWorkers(assigned, CoordinatorFinalCut{
+		Start: start, Decision: CoordinatorHarnessInvalid, CheckpointFailed: true,
+	})
+	if err != nil {
+		result.failFinalization(err, CoordinatorHarnessInvalid, "controller_unknown", "invalid")
+	}
+	result.Outcome, result.Code = CoordinatorHarnessInvalid, CoordinatorCodeCheckpoint
+	return result
+}
+
+func (c *Coordinator) finalizeStoppedWorkers(
+	assigned [coordinatorWorkerCount]bool, cut CoordinatorFinalCut,
+) ([]WorkerSnapshot, error) {
+	final, err := c.stopAssignedSnapshots(cut.Start.Fence, assigned)
+	if err != nil {
+		return nil, err
+	}
+	if c.hooks != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), c.cleanupTimeout)
+		defer cancel()
+		cut.At, cut.FinalSnapshots = c.clock.Now(), final
+		if err := c.hooks.Finalize(ctx, cut); err != nil {
+			return nil, err
+		}
+	}
+	return final, nil
+}
+
+// failFinalization records diagnostics while preserving the existing fail-closed
+// orchestration result. The observed decision remains separate from the verdict.
+func (r *CoordinatorResult) failFinalization(err error, decision CoordinatorOutcome, stage, reason string) {
+	r.Outcome, r.Code = CoordinatorHarnessInvalid, CoordinatorCodeFinalize
+	r.FinalizationFailure = finalizationDiagnostic(err, stage, reason)
+	r.FinalizationFailure.ObservedDecision = decision
+	r.FinalizationFailure = r.FinalizationFailure.Bounded()
 }
 
 func lockCoordinatorTerminationReason(
@@ -1876,13 +1966,13 @@ func (c *Coordinator) checkpointRoundWithin(
 	if len(assignments) != coordinatorWorkerCount || maximum <= 0 {
 		return nil, coordinatorRoundStageFailed
 	}
-	return c.checkpointRoundWithTimeout(parent, assignments, fence, min(c.roundTimeout, maximum))
+	return c.checkpointRoundWithTimeout(parent, assignments, WorkerCheckpointRequest{WorkerFence: fence}, min(c.roundTimeout, maximum))
 }
 
 func (c *Coordinator) checkpointRoundWithTimeout(
 	parent context.Context,
 	assignments []CoordinatorAssignment,
-	fence WorkerFence,
+	request WorkerCheckpointRequest,
 	timeout time.Duration,
 ) ([]WorkerSnapshot, coordinatorRoundDisposition) {
 	if len(assignments) != coordinatorWorkerCount || timeout <= 0 {
@@ -1901,9 +1991,7 @@ func (c *Coordinator) checkpointRoundWithTimeout(
 		go func() {
 			defer wait.Done()
 			result := &results[workerID]
-			snapshot, err := c.workers[workerID].Checkpoint(
-				roundContext, WorkerCheckpointRequest{WorkerFence: fence},
-			)
+			snapshot, err := c.workers[workerID].Checkpoint(roundContext, request)
 			result.snapshot = snapshot
 			result.err = err
 			result.valid = err == nil && snapshot.WorkerID == uint64(workerID) &&
@@ -1926,6 +2014,25 @@ func (c *Coordinator) checkpointRoundWithTimeout(
 	return snapshots, disposition
 }
 
+// prepareRehearsalTerminal pauses new planned expirations before the first cut and
+// gives all checkpoints one readiness budget. Replacements already needed
+// keep using the worker scheduler until the generation stops.
+func (c *Coordinator) prepareRehearsalTerminal(
+	ctx context.Context,
+	assignments []CoordinatorAssignment,
+	fence WorkerFence,
+	timeout time.Duration,
+) ([]WorkerSnapshot, coordinatorRoundDisposition) {
+	deadline := c.clock.Now().Add(timeout)
+	checkpoint, disposition := c.checkpointRoundWithTimeout(ctx, assignments, WorkerCheckpointRequest{
+		WorkerFence: fence, PauseSessionExpiry: true,
+	}, timeout)
+	if disposition != coordinatorRoundSucceeded {
+		return nil, disposition
+	}
+	return c.waitForTerminalSnapshotsReady(ctx, assignments, fence, checkpoint, deadline)
+}
+
 // waitForTerminalSnapshotsReady proves current replacement completion from
 // exact snapshots. WorkerStatus.TrafficReady is deliberately sticky after the
 // initial readiness barrier and therefore cannot prove a churn-free terminal
@@ -1935,38 +2042,38 @@ func (c *Coordinator) waitForTerminalSnapshotsReady(
 	assignments []CoordinatorAssignment,
 	fence WorkerFence,
 	initial []WorkerSnapshot,
-	maximumWait time.Duration,
+	deadline time.Time,
 ) ([]WorkerSnapshot, coordinatorRoundDisposition) {
-	if ctx == nil || len(assignments) != coordinatorWorkerCount || maximumWait <= 0 {
+	if ctx == nil || len(assignments) != coordinatorWorkerCount {
 		return nil, coordinatorRoundStageFailed
 	}
-	if !terminalSnapshotsNeedTrafficRecovery(initial) {
-		return initial, coordinatorRoundSucceeded
-	}
-	ticker := c.clock.NewTicker(time.Second)
-	if ticker == nil {
-		return nil, coordinatorRoundStageFailed
-	}
-	defer ticker.Stop()
-	deadline := c.clock.Now().Add(maximumWait)
+	snapshots := initial
 	for {
+		if ctx.Err() != nil {
+			return nil, coordinatorRoundParentCanceled
+		}
+		remaining := deadline.Sub(c.clock.Now())
+		if remaining <= 0 {
+			return nil, coordinatorRoundStageFailed
+		}
+		if !terminalSnapshotsNeedTrafficRecovery(snapshots) {
+			return snapshots, coordinatorRoundSucceeded
+		}
+		ticker := c.clock.NewTicker(min(time.Second, remaining))
+		if ticker == nil {
+			return nil, coordinatorRoundStageFailed
+		}
 		select {
 		case <-ctx.Done():
+			ticker.Stop()
 			return nil, coordinatorRoundParentCanceled
 		case <-ticker.C():
-			now := c.clock.Now()
-			if !now.Before(deadline) {
-				return nil, coordinatorRoundStageFailed
-			}
-			snapshots, disposition := c.checkpointRoundWithin(
-				ctx, assignments, fence, deadline.Sub(now),
-			)
-			if disposition != coordinatorRoundSucceeded {
-				return nil, disposition
-			}
-			if !terminalSnapshotsNeedTrafficRecovery(snapshots) {
-				return snapshots, coordinatorRoundSucceeded
-			}
+			ticker.Stop()
+		}
+		var disposition coordinatorRoundDisposition
+		snapshots, disposition = c.checkpointRoundWithin(ctx, assignments, fence, deadline.Sub(c.clock.Now()))
+		if disposition != coordinatorRoundSucceeded {
+			return nil, disposition
 		}
 	}
 }
@@ -2085,9 +2192,9 @@ func (c *Coordinator) deliverGrant(
 	assignments []CoordinatorAssignment,
 	request WorkerGrantRequest,
 	maxRoundTimeout time.Duration,
-) (coordinatorRoundDisposition, CoordinatorWorkerFailure) {
+) (coordinatorRoundDisposition, CoordinatorWorkerFailure, CoordinatorGrantFailures) {
 	if maxRoundTimeout <= 0 {
-		return coordinatorRoundStageFailed, CoordinatorWorkerFailure{}
+		return coordinatorRoundStageFailed, CoordinatorWorkerFailure{}, CoordinatorGrantFailures{}
 	}
 	grantRoundTimeout := min(c.roundTimeout, maxRoundTimeout)
 	roundContext, cancel := context.WithTimeoutCause(parent, grantRoundTimeout, errCoordinatorRoundDeadline)
@@ -2095,6 +2202,7 @@ func (c *Coordinator) deliverGrant(
 	type grantResult struct {
 		response WorkerGrantResponse
 		err      error
+		attempts uint8
 	}
 	results := [coordinatorWorkerCount]grantResult{}
 	var wait sync.WaitGroup
@@ -2103,6 +2211,7 @@ func (c *Coordinator) deliverGrant(
 		go func() {
 			defer wait.Done()
 			for attempt := 0; attempt < 2; attempt++ {
+				results[workerID].attempts++
 				results[workerID].response, results[workerID].err = c.workers[workerID].Grant(roundContext, request)
 				if results[workerID].err == nil || roundContext.Err() != nil {
 					return
@@ -2117,6 +2226,7 @@ func (c *Coordinator) deliverGrant(
 	wait.Wait()
 	var evidence [coordinatorWorkerCount]coordinatorRoundEvidence
 	var workerFailure CoordinatorWorkerFailure
+	var grantFailures CoordinatorGrantFailures
 	for workerID, result := range results {
 		if workerFailure.RuntimeCode == "" {
 			var apiError *WorkerAPIError
@@ -2129,12 +2239,15 @@ func (c *Coordinator) deliverGrant(
 			sameWorkerFence(result.response.WorkerFence, assignments[workerID].WorkerFence) &&
 			result.response.WorkerID == uint64(workerID) && result.response.WorkerCount == coordinatorWorkerCount &&
 			result.response.Sequence == request.Sequence && result.response.Released == expectedReleased}
+		if !evidence[workerID].valid {
+			grantFailures[workerID] = coordinatorGrantFailure(parent, roundContext, assignments[workerID].WorkerAssignment, request, result.response, result.attempts, result.err)
+		}
 	}
 	disposition := resolveCoordinatorRoundDisposition(parent, roundContext, evidence)
 	if disposition == coordinatorRoundStageFailed && workerFailure.RuntimeCode == "" {
 		workerFailure = c.recoverLateGrantFailure(parent, assignments, request)
 	}
-	return disposition, workerFailure
+	return disposition, workerFailure, grantFailures
 }
 
 // recoverLateGrantFailure reads only the bounded worker status projection
@@ -2307,8 +2420,18 @@ func (c *Coordinator) stopAssignedSnapshots(fence WorkerFence, assigned [coordin
 	wait.Wait()
 	snapshots := make([]WorkerSnapshot, coordinatorWorkerCount)
 	for workerID, result := range results {
-		if !assigned[workerID] || result.err != nil {
-			return nil, ErrCoordinatorSnapshotCount
+		if !assigned[workerID] {
+			return nil, newFinalizationError("worker_stop", "snapshot_unavailable", ErrCoordinatorSnapshotCount)
+		}
+		if result.err != nil {
+			reason := "control_failed"
+			switch {
+			case errors.Is(result.err, context.DeadlineExceeded):
+				reason = "deadline"
+			case errors.Is(result.err, context.Canceled):
+				reason = "canceled"
+			}
+			return nil, newFinalizationError("worker_stop", reason, errors.Join(ErrCoordinatorSnapshotCount, result.err))
 		}
 		snapshots[workerID] = result.snapshot
 	}
@@ -2612,9 +2735,14 @@ func (a *CoordinatorSnapshotAggregator) Aggregate(snapshots []WorkerSnapshot) (C
 		}
 	}
 	thresholdSchema := ordered[0].Sync.Thresholds
+	hotSchema := ordered[0].HotSendackThresholds
 	for workerID := 1; workerID < coordinatorWorkerCount; workerID++ {
-		if ordered[workerID].Sync.Thresholds.P99Limit != thresholdSchema.P99Limit ||
+		if ordered[workerID].Sync.Thresholds.P95Limit != thresholdSchema.P95Limit || ordered[workerID].Sync.Thresholds.P99Limit != thresholdSchema.P99Limit ||
 			ordered[workerID].Sync.Thresholds.P999Limit != thresholdSchema.P999Limit {
+			return CoordinatorSnapshot{}, ErrCoordinatorHistogramSchema
+		}
+		if ordered[workerID].HotSendackThresholds.P95Limit != hotSchema.P95Limit || ordered[workerID].HotSendackThresholds.P99Limit != hotSchema.P99Limit ||
+			ordered[workerID].HotSendackThresholds.P999Limit != hotSchema.P999Limit {
 			return CoordinatorSnapshot{}, ErrCoordinatorHistogramSchema
 		}
 	}
@@ -2694,6 +2822,7 @@ func coordinatorSnapshotRegressed(
 		current.Generated.Canary, current.Generated.PayloadBytes,
 		current.Messages.Sent, current.Messages.SendAttempts, current.Messages.SendAcknowledged,
 		current.Messages.FirstAttempts, current.Messages.FirstAttemptFailures,
+		current.Messages.FirstAttemptDeadlines, current.Messages.FirstAttemptDeadlineResolved, current.Messages.FirstAttemptTimeouts,
 		current.Messages.SendRejected, current.Messages.Received, current.Messages.ReceiveAcknowledged,
 		current.Messages.ReceiveAckFailures, current.Messages.RetryAttempts, current.Messages.Terminal,
 		current.Messages.TerminalReasons.RetryExhausted.Total,
@@ -2729,6 +2858,7 @@ func coordinatorSnapshotRegressed(
 		previous.Generated.Canary, previous.Generated.PayloadBytes,
 		previous.Messages.Sent, previous.Messages.SendAttempts, previous.Messages.SendAcknowledged,
 		previous.Messages.FirstAttempts, previous.Messages.FirstAttemptFailures,
+		previous.Messages.FirstAttemptDeadlines, previous.Messages.FirstAttemptDeadlineResolved, previous.Messages.FirstAttemptTimeouts,
 		previous.Messages.SendRejected, previous.Messages.Received, previous.Messages.ReceiveAcknowledged,
 		previous.Messages.ReceiveAckFailures, previous.Messages.RetryAttempts, previous.Messages.Terminal,
 		previous.Messages.TerminalReasons.RetryExhausted.Total,
@@ -2778,7 +2908,10 @@ func coordinatorSnapshotRegressed(
 			return true
 		}
 	}
-	return coordinatorHistogramRegressed(current.Sync.ConnectLatency, previous.Sync.ConnectLatency) ||
+	return hotThresholdsRegressed(current.HotSendackThresholds, previous.HotSendackThresholds) ||
+		((current.Sync.Thresholds.P95Limit != 0 || previous.Sync.Thresholds.P95Limit != 0) &&
+			hotThresholdsRegressed(current.Sync.Thresholds, previous.Sync.Thresholds)) ||
+		coordinatorHistogramRegressed(current.Sync.ConnectLatency, previous.Sync.ConnectLatency) ||
 		coordinatorHistogramRegressed(current.Sync.Latency, previous.Sync.Latency) ||
 		coordinatorHistogramRegressed(current.HotSendackLatency, previous.HotSendackLatency) ||
 		coordinatorHistogramRegressed(current.ColdFirstCreateSendackLatency, previous.ColdFirstCreateSendackLatency) ||
@@ -2926,10 +3059,13 @@ func addCoordinatorGenerated(total *WorkerGeneratedSnapshot, value WorkerGenerat
 }
 
 func addCoordinatorMessages(total *WorkerMessageSnapshot, value WorkerMessageSnapshot) error {
-	values := [23]struct{ destination, source *uint64 }{
+	values := [26]struct{ destination, source *uint64 }{
 		{&total.Sent, &value.Sent}, {&total.SendAttempts, &value.SendAttempts},
 		{&total.SendAcknowledged, &value.SendAcknowledged},
 		{&total.FirstAttempts, &value.FirstAttempts}, {&total.FirstAttemptFailures, &value.FirstAttemptFailures},
+		{&total.FirstAttemptDeadlines, &value.FirstAttemptDeadlines},
+		{&total.FirstAttemptDeadlineResolved, &value.FirstAttemptDeadlineResolved},
+		{&total.FirstAttemptTimeouts, &value.FirstAttemptTimeouts},
 		{&total.SendRejected, &value.SendRejected},
 		{&total.Received, &value.Received}, {&total.ReceiveAcknowledged, &value.ReceiveAcknowledged},
 		{&total.ReceiveAckFailures, &value.ReceiveAckFailures}, {&total.RetryAttempts, &value.RetryAttempts},
@@ -2971,14 +3107,15 @@ func addCoordinatorSync(total *WorkerSyncSnapshot, value WorkerSyncSnapshot) err
 }
 
 func addCoordinatorLatencyThresholds(total *LatencyThresholdCounters, value LatencyThresholdCounters) error {
-	if total.P99Limit == 0 && total.P999Limit == 0 {
-		total.P99Limit, total.P999Limit = value.P99Limit, value.P999Limit
+	if total.P95Limit == 0 && total.P99Limit == 0 && total.P999Limit == 0 {
+		total.P95Limit, total.P99Limit, total.P999Limit = value.P95Limit, value.P99Limit, value.P999Limit
 	}
-	if total.P99Limit != value.P99Limit || total.P999Limit != value.P999Limit {
+	if total.P95Limit != value.P95Limit || total.P99Limit != value.P99Limit || total.P999Limit != value.P999Limit {
 		return ErrCoordinatorHistogramSchema
 	}
-	fields := [4]struct{ destination, source *uint64 }{
+	fields := [5]struct{ destination, source *uint64 }{
 		{&total.Count, &value.Count}, {&total.AboveP99, &value.AboveP99},
+		{&total.AboveP95, &value.AboveP95},
 		{&total.AboveP999, &value.AboveP999}, {&total.Above10Seconds, &value.Above10Seconds},
 	}
 	return addCoordinatorUint64Fields(fields[:])

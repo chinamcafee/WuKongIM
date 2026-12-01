@@ -17,3 +17,22 @@
 - [x] M03：解决配置、文档、工作流、Web/Demo 及构建产物冲突，完成适用契约检查。
 - [x] M04：运行全范围 Go 门禁及关键真实进程回归，记录结果与外部门禁。
 - [x] M05：提交完整合并并推送 origin/main，验证双方父提交可达和远端一致。
+
+# Link-U / WuKongIM 上游合并任务 · 第二轮（v3.0.0，2026-12-01）
+
+技术依据：本仓 `main` `4c45af400`（fork 独有提交 897）、共同基线 `354902caa`、待合并上游 `fbc58b05b`（`v3.0.0-2-gfbc58b05b`，上游独有提交 437），以及上游 3.0.0 的 48 条产品 API 合同（`https://docs.githubim.com/contracts/product-http.openapi.json`）。
+
+## 保留契约（第二轮复核）
+
+- 产品 HTTP v3 的 Link-U 独有接口：`channel/whitelist_add`、`channel/whitelist_remove`、`channel/whitelist_remove_all`、`channel/expire`、denylist 与 subscriber 系列。
+- Presence 凭据围栏与 wire 版本：`W K V P 3` / `W K V R 3`、op 9–13、`CredentialVersion`/`LoginSessionID`/`CredentialExpiresAt`、route 准入与 owner route 恢复。
+- 精确未读回执、签名好友发送鉴权、WebHook 持久 outbox、WKProto v6 失败封套、设备级 CMD 游标。
+- 适配上游 3.0.0 新增的有界恢复/generation 编解码、会话目录、MQTT、备份迁移、工具链与站点契约；不以整文件覆盖业务实现。
+
+## 子任务
+
+- [x] M06：审计 100 个冲突、冻结双方父提交、记录 fork 契约与 wire 兼容决策。
+- [x] M07：解决运行时代码与 wire 兼容冲突，补齐上游新编解码中的 fork 字段。
+- [x] M08：解决配置、文档、工作流、站点与构建产物冲突，记录 Manager 认证收紧的影响面。
+- [x] M09：运行全范围 Go 门禁、站点门禁与 FLOW 契约，11 条首轮失败收敛为 0。
+- [x] M10：提交 v3.0.0 合并并推送 origin/main，验证双父提交可达与远端一致。

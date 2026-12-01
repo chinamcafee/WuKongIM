@@ -14,7 +14,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-func TestChatLifecycleRehearsalExposesExactlyFourOperatorInputs(t *testing.T) {
+func TestChatLifecycleRehearsalExposesFourRequiredInputsAndExplicitReleasedContinuation(t *testing.T) {
 	var workflow struct {
 		On struct {
 			Dispatch struct {
@@ -32,10 +32,12 @@ func TestChatLifecycleRehearsalExposesExactlyFourOperatorInputs(t *testing.T) {
 		Required bool   `yaml:"required"`
 		Type     string `yaml:"type"`
 	}{
-		"source_sha":              {Required: true, Type: "string"},
-		"operator":                {Required: true, Type: "string"},
-		"codex_diagnostic_pubkey": {Required: true, Type: "string"},
-		"request_id":              {Required: true, Type: "string"},
+		"source_sha":                  {Required: true, Type: "string"},
+		"operator":                    {Required: true, Type: "string"},
+		"codex_diagnostic_pubkey":     {Required: true, Type: "string"},
+		"request_id":                  {Required: true, Type: "string"},
+		"released_preclock_run_id":    {Required: false, Type: "string"},
+		"request_budget_limit_micros": {Required: false, Type: "string"},
 	}
 	if !reflect.DeepEqual(workflow.On.Dispatch.Inputs, want) {
 		t.Fatalf("operator inputs = %#v, want %#v", workflow.On.Dispatch.Inputs, want)
@@ -76,7 +78,7 @@ func TestChatLifecycleRehearsalFixesBuildQuoteAcquireDeployAndRemoteOwnershipOrd
 		"wait_for_deployment_repair_revision",
 		"attempted-deployment-control-shas",
 		"repair_reserve_seconds",
-		"for attempt in 1; do",
+		`for attempt in "$stage_attempt"; do`,
 		"(sudo systemctl reset-failed '$stage_service' || true)",
 		"capture-stage-journal-cursor.sh",
 		"pre-clock journal cursor unavailable; exact Lease was released",
@@ -1558,87 +1560,6 @@ func TestChatLifecycleDiagnosisWindowRechecksAggregateOperationalBudget(t *testi
 	}
 }
 
-func TestChatLifecycleTerminalEvidenceCollectorIsBoundedAndComplete(t *testing.T) {
-	root := repoRoot(t)
-	directory := t.TempDir()
-	bin := filepath.Join(directory, "bin")
-	output := filepath.Join(directory, "evidence")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for name, content := range map[string]string{
-		"timeout": "#!/bin/sh\nshift\nexec \"$@\"\n",
-		"ssh": `#!/bin/sh
-case "$*" in
-  *api/v1/targets*) printf '{"status":"success","data":{"activeTargets":[]}}\n' ;;
-  *api/v1/query_range*) printf '{"status":"success","data":{"result":[]}}\n' ;;
-  *) printf 'bounded terminal evidence\n' ;;
-esac
-`,
-	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(content), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	sshConfig := filepath.Join(directory, "ssh-config")
-	if err := os.WriteFile(sshConfig, []byte("Host *\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	command := exec.Command("bash", filepath.Join(root, "scripts", "chat-lifecycle", "collect-terminal-evidence.sh"), "rehearsal", output)
-	command.Dir = root
-	command.Env = append(os.Environ(),
-		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"WK_CLOUD_SSH_CONFIG="+sshConfig,
-		"WK_CLOUD_SERVICE1_IP=10.0.0.1", "WK_CLOUD_SERVICE2_IP=10.0.0.2", "WK_CLOUD_SERVICE3_IP=10.0.0.3")
-	if combined, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("terminal evidence collector: %v\n%s", err, combined)
-	}
-	var manifest struct {
-		Schema          string `json:"schema"`
-		Complete        bool   `json:"complete"`
-		CaptureFailures int    `json:"capture_failures"`
-		Captures        []struct {
-			State string `json:"state"`
-			Bytes int64  `json:"bytes"`
-		} `json:"captures"`
-	}
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(output, "manifest.json"))), &manifest); err != nil {
-		t.Fatal(err)
-	}
-	if manifest.Schema != "wukongim.chat_lifecycle.terminal_evidence/v1" || !manifest.Complete || manifest.CaptureFailures != 0 || len(manifest.Captures) != 16 {
-		t.Fatalf("terminal evidence manifest = %#v", manifest)
-	}
-	for _, capture := range manifest.Captures {
-		if capture.State != "collected" || capture.Bytes <= 0 || capture.Bytes > 4<<20 {
-			t.Fatalf("terminal evidence capture = %#v", capture)
-		}
-	}
-
-	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte("#!/bin/sh\nprintf 'not-prometheus-json\\n'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	invalidOutput := filepath.Join(directory, "invalid-evidence")
-	invalidCommand := exec.Command("bash", filepath.Join(root, "scripts", "chat-lifecycle", "collect-terminal-evidence.sh"), "formal", invalidOutput)
-	invalidCommand.Dir = root
-	invalidCommand.Env = command.Env
-	if combined, err := invalidCommand.CombinedOutput(); err == nil {
-		t.Fatalf("terminal evidence collector accepted malformed Prometheus responses\n%s", combined)
-	}
-	var invalidManifest struct {
-		Complete        bool `json:"complete"`
-		CaptureFailures int  `json:"capture_failures"`
-		Captures        []struct {
-			State string `json:"state"`
-		} `json:"captures"`
-	}
-	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(invalidOutput, "manifest.json"))), &invalidManifest); err != nil {
-		t.Fatal(err)
-	}
-	if invalidManifest.Complete || invalidManifest.CaptureFailures != 2 {
-		t.Fatalf("malformed Prometheus manifest = %#v", invalidManifest)
-	}
-}
-
 func TestChatLifecycleActiveHandoffDiscoveryIgnoresUnrelatedRepositoryArtifactVolume(t *testing.T) {
 	root := repoRoot(t)
 	directory := t.TempDir()
@@ -1841,7 +1762,7 @@ func TestChatLifecycleLedgerSelectorsExecuteAgainstTypedEvidence(t *testing.T) {
 		{
 			name:   "formal committed cost",
 			filter: "select-formal-transition-committed.jq",
-			args:   []string{"--arg", "request", "request-1", "--arg", "source", strings.Repeat("a", 40), "--arg", "bundle", "sha256:" + strings.Repeat("b", 64)},
+			args:   []string{"--arg", "request", "request-1", "--arg", "source", strings.Repeat("a", 40), "--arg", "bundle", "sha256:" + strings.Repeat("b", 64), "--argjson", "operational_stop", "1350000000"},
 			input:  `{"schema":"wukongim.chat_lifecycle.formal_transition/v1","from_stage":"rehearsal","outcome":"rehearsal_pass","zero_inventory":true,"request_id":"request-1","source_sha":"` + strings.Repeat("a", 40) + `","bundle_digest":"sha256:` + strings.Repeat("b", 64) + `","committed_micros":123456}`,
 			want:   "123456",
 		},

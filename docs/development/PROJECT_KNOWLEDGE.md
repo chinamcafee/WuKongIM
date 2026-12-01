@@ -1,5 +1,547 @@
 # Project Knowledge
 
+- Channel append route floors must remain protected across authority reads and
+  runtime apply, including capacity eviction. Recoverable floors share an idle
+  LRU with entry and owned-byte bounds. After eviction, a missing floor must be
+  re-established from Slot authority before accepting route metadata. A wide
+  identity can be evicted only with matching support on all possible Slot
+  owners. Individually oversized reloadable rows keep their exact floor only
+  while callers hold it. Test
+  growth across successive identity cohorts and deliberately delay an older read
+  past invalidation and capacity pressure.
+
+- Recovery probe batching must survive the storage adapter: 64 admitted fresh
+  authority promises previously caused 64 synchronous WAL commits. The public
+  real-storage regression now requires at most four, including engine overhead,
+  and observes one after coalescing, with reopen and stale-authority checks.
+  Promise rows remain outside the log, with the same append locks and durable
+  publication. A lower duplicate rejected only by a staged higher promise shares
+  that commit's failure; only an already durable higher promise independently
+  justifies stale authority. Real cancellation coverage checks this against the
+  public durable state. This removes measured write amplification; it does not by itself
+  establish original-scale timeout recovery or isolate all storage latency.
+
+- Channel metadata application holds ownership by exact Channel identity through
+  runtime application and authoritative cache publication. The 256 management
+  shards protect only active ownership, never recovery or runtime I/O. Same-key
+  request waiters retain their deadlines; migration still yields on contention.
+  Completed ownership removes its key and empty map, leaving no idle registry.
+  The public controlled-return regression proves cross-Channel isolation, not
+  original-scale latency acceptance or the cause of every observed timeout.
+
+- Person-directory source admission retains a 32-item low-load target, 1 ms
+  collection, eight physical calls and 4096 mutation/waiter credits. An owner
+  that actually waited may coalesce only already-ready batches into the existing
+  128-item physical bound. Work transfers under queue ownership; the executor
+  joins actual durable work even after original waiting owners retire. Controlled
+  public evidence verifies 128 queued results in one available turn versus 32,
+  with 137 actual fresh fences, not an original-scale performance pass.
+
+- Slot async apply can share one BatchStateMachine call across at most four
+  already-queued ordinary Ready records of the same generation and term. This
+  adds no collection delay or admission capacity. Each original prepaid lease,
+  response and Future remains owned until durable apply or terminal cleanup;
+  snapshots, configuration changes, gaps and unsupported FSMs remain separate.
+  The public disk-backed regression confirms `[1, 1, 1]` durable calls become
+  `[1, 2]` for a frozen three-command case; this is not an original-scale pass.
+
+- Breaking changes and upgrades require the user's explicit prior approval for
+  their disclosed compatibility impact and migration/backup/rollback plan; see
+  [AGENTS.md](../../AGENTS.md), “Breaking Changes and Upgrades”. General task
+  authorization does not approve an undisclosed compatibility break.
+
+- The operator temporarily suspended `channel-append` in the three-node hosted-runner
+  performance matrix pending a controlled performance environment. Mixed SEND, TCP
+  SENDACK, correctness/race and nightly lifecycle checks remain enabled. Existing
+  failures remain failures; absence of this check is not performance qualification.
+  Baseline reuse still requires all three original seams, so suspended runs cannot
+  establish a new full baseline. Restore the matrix entry and its static contract
+  together when re-enabling channel-append.
+
+- Channel quorum retry receipt maps grow on actual use instead of reserving the
+  configured command allowance for every installed empty Channel. The logical
+  retention limit, oldest-command eviction and durable retry lookup are unchanged.
+  The public sparse-resident integration test compares 10,000 live empty Channels
+  with allowances 1 and 64 in both orders under a fixed 8 MiB excess-heap budget;
+  it samples before Release and joins cleanup. This resource regression proves
+  unused-capacity overhead only, not a live workload's complete heap attribution.
+
+- A committed quorum retry retains its verified manifest and rebuilds the original
+  receipt under the installed authority. The pending durability round owns its
+  payload until a definite outcome. The append-route cache also packs exact
+  floors without dropping the latest route on runtime eviction. Non-reloadable
+  floor counts still follow distinct identities. A discarded floor requires a
+  replacement authority proof.
+- Only person recipient hints populate the append metadata cache. A
+  32,768-entry LRU and 4 MiB identity-byte limit protect its recency and ownership;
+  group batches still read mutable metadata from the authority. Restore drops
+  old entries and advances the fill generation. Sparse idempotency filters hold
+  up to eight committed hash pairs before promoting into their existing Bloom
+  layers. Sharded mailboxes clear borrowed item references on handler exit,
+  including failure and panic, while keeping their reusable batch arrays.
+- Diagnostic key and range indexes clear evicted FIFO slots before slicing
+  forward. Live slices can retain the whole allocation, including an evicted
+  key's string backing. The Record/Query regression checks both heap release
+  and lookup of the most recent events.
+
+Lifecycle metrics preserve optional block-cache and memtable-reservation byte
+gauges in fixed channel_log/meta/raft order. Missing, duplicate or invalid optional
+values stay unknown and never weaken original required metrics. Only successful,
+complete existing GC observation rounds may emit storage-memory diagnostics:
+16 lines, each at most4KiB, independently of the 64 failure-line budget. No extra
+HTTP/GC requests, timers, profiles or gate changes are introduced. Gauge producer
+age, evicted reader pins, flushable-batch backing and total heap attribution remain
+unknown; configured cache capacity and these gauges are not RSS or process limits.
+
+Full Presence recovery failures retain one immutable closed step/kind receipt
+with step elapsed time and the remaining original context budget at entry.
+Parallel Begin freezes its first actual error before joining late owner cuts;
+normalization keeps the historical not-ready family and the original receipt.
+The shared formatter adds four scalar fields to existing activation failure
+logs without new events, identities, retries or deadline resets. Successful
+steps retain no failure receipt. Generic old provider-phase logs cannot be used
+to reconstruct missing Full substep evidence or establish a physical cause.
+
+The diagnostics Store ring is the sole owner of retained Event values. Its ID
+index stores ring slots and validates each slot's exact event ID under the
+existing lock before lookup, so overwritten IDs cannot resolve a replacement
+event. Public Record/Query memory regression covers a 50,000-event ring through
+150,000 writes with an 8 MiB additional retained-heap budget after construction
+and index warm-up. This removes duplicate Event retention; it does not establish
+that all long-run heap growth is a leak or remove bounded storage-cache warm-up.
+
+Lifecycle grant tick failures retain one failure-only record of the actual
+rejected guard, closed predicate, prior-tick presence and signed age/interval.
+Observed flags distinguish missing clocks from measured zero; capacity phase-end
+rejection is not cadence attribution. The CLI exports one bounded sanitized line
+without raw times or identities and preserves its original summary and exit.
+Capture reuses existing clock values; the 10ms cadence tolerance, 1.25s age and
+coverage budgets, grants, latency gates and joined cleanup remain unchanged.
+These observations distinguish clock-boundary hypotheses, not CPU, network or
+product causes; historical missing evidence is never reconstructed.
+
+Chat-lifecycle worker protocol v16 records fixed exact hot-SENDACK threshold
+counters using the same ACK duration as its unchanged sixteen-bucket histogram.
+This supports configured limits such as 600ms without interpolating the
+400ms/1s bucket. Native verdicts and passive logs share checked aggregation;
+wrong limits, sample-count mismatch, regression and overflow fail closed.
+Legacy 400ms evidence may use its exact histogram boundary; absent 600ms
+counters cannot qualify. Report v8 and timeout/correctness gates stay unchanged.
+No extra clock, RPC or retained message history is introduced.
+
+Chat-lifecycle fixed group rosters align their member stride with the worker
+count. Otherwise a 2,000-group/three-worker catalog needs member ordinal three
+before a group owner sees a second member: reducing online users from 10,000 to
+5,000 then strands sampled group work until its unchanged eligibility deadline.
+The aligned layout retains group sizes, traffic shares, UID ownership and bounded
+O(1) membership reconstruction; padding residues are not group members. Fresh
+runs prepare the resulting roster. Old runs and their evidence retain their
+original source/layout and are never resumed or relabeled.
+Driver ownership does not choose a group's product gateway: each member retains
+the original catalog-ordinal gateway projection, avoiding same-node fanout after
+roster alignment. The copied endpoint pool is fixed per generation; route
+selection is O(1) before the existing token upsert, with no added RPC or history.
+
+Lifecycle bootstrap retains its global 100-login/s clock and bounded Starting
+sessions. The production three-worker composition admits four full HTTP syncs
+per generation (twelve total), including all pages and existing endpoint
+fallback, below one node's sixteen active list requests. Waiting remains inside
+the original caller context and native sync latency. No extra goroutine, retry,
+history or product admission change is introduced; cancellation never dispatches
+a queued sync after its permit becomes available. This does not prove the exact
+unrecorded cause of historical CI sync failures.
+
+Tests disable Top history with `WK_TOP_API_ENABLE=false` while retaining
+`WK_METRICS_ENABLE=true`. In this mode the hidden sampler refreshes resource and
+storage gauges without allocating a Top ring, collecting cluster snapshots or
+running Top history alerts. This test policy does not relabel earlier runs or
+change their latency/correctness gates; enabled Top keeps its existing history.
+
+Transport observation flushes reuse one drain-owned event batch rather than
+allocating a new slice every tick. The existing finite aggregate-key population
+bounds its growth; delivery clears references, while duration samples remain
+detached for observers that retain them. Counters arriving during a slow callback
+stay in their shards and Stop joins their final delivery. This reduces one measured
+allocation source; it does not establish full-workload heap or RSS attribution.
+
+`BoundedBatchPool` sizes a new backing array from ready queue depth rather than
+the maximum batch size. This depth is an allocation hint, not an admission or
+batch limit: late arrivals may still grow the batch during collection and
+executor retry. Sparse allocation benchmarks do not certify end-to-end
+throughput or explain every timeout in a shared-host diagnostic run.
+
+WKProto tooling-client pumps reuse transport storage only after synchronous
+write completion or decoded payload detachment. Writer compaction clears old
+request references; reader compaction returns small suffixes to the configured
+read base instead of retaining a large frame's peak allocation. Decoded payloads
+and pending-message ownership remain independent of these reusable buffers.
+The reader fills a single owned buffer directly, growing only for a full
+incomplete frame. Chat-lifecycle sessions use an 8KiB initial buffer rather than
+two 64KiB buffers per connection. Memory-allocation regressions and connected
+factory tests retain fragmented-frame, EOF and payload-ownership controls;
+their heap deltas do not certify full-workload RSS or performance acceptance.
+
+Mixed-SEND boundary evidence retains fixed permission stage/result, admission
+ownership and SENDACK metric families, within the existing 4MiB artifact cap.
+Warmup failures include at most 32 synthetic client sequences. These boundary
+reads add no per-SEND work or retry; a route-not-ready label alone cannot prove
+admission pressure, leader movement or a persistence cause.
+Counter-enabled mixed benchmarks also retain up to 32 existing gateway failure
+logs as synthetic sequences and closed error-chain categories, in a separate
+64KiB sidecar. Their logger stays debug-disabled and discards identity/error text;
+absence of a captured log is not proof of SEND success. Slot read-barrier result
+histograms separate unavailable read causes at the same boundary, while original
+pre-append stage semantics remain unchanged for failed directory admission.
+
+Chat-lifecycle report v8 / threshold contract v2 separates `local_diagnostic`,
+`rehearsal`, and `formal_protocol` scope. A formal-protocol report still requires
+same-source/run/Lease external Linux hardware, independent-host and disk proof;
+configuration names cannot certify the environment. Mac pressure diagnostics do
+not qualify the four-host cloud target. Preserve historical `operator_stop` and
+incomplete evidence without relabeling them under the new contract. The 400ms
+contract has historical calibration, not a hardware-independent promise; see the
+[gate reassessment](../reports/2026-10-25-performance-gate-applicability.md).
+Latency warmup is ten minutes; formal/rehearsal resource warmup stays two hours.
+The first valid cumulative cut is a baseline. Positive latency qualification
+requires a rolling ten-minute interval, at least 1,000 hot/cold/full-sync attempt
+samples each, and a final cut no older than five seconds. This sample floor
+resolves the p99.9 rank, not statistical confidence. Deltas count at their end
+cut; gaps exceeding ten minutes reset positive qualification. Resource-only
+observations cannot refresh it. Numerical limits, the five-minute sustained
+breach rule and correctness gates are unchanged; short local diagnostics may
+run with insufficient evidence, but elapsed rehearsal time alone cannot pass.
+Qualification persists baseline/start/end elapsed positions from one monotonic
+process clock; duration, order and freshness use those positions. Serialized
+wall timestamps are audit fields, not a reconstructed qualification clock.
+Current P99 result and capacity consumers require v8/v2 or v12/v6 with the
+matching original-attempt policy. Missing offsets still fail validation.
+Historical v7 reports remain available for diagnosis.
+
+Lifecycle benchmark session expiry and generation stop fence new RECV work
+before closing transport. An already admitted RECVACK keeps the existing write
+deadline so planned cancellation cannot turn it into worker harness code 17.
+Real RECVACK cancellations, write deadlines, and disconnect errors retain their
+existing evidence classifications.
+
+Lifecycle driver `SDKAdmission` includes the entire `SessionPool.TrySend`,
+including its online-table read lock. Engine step-lock and owner-queue wait
+metrics do not measure that lock. Optional static runtime trace regions split
+`pool_lookup` from `client_try_send` on the same goroutine; they retain no UID.
+Runtime Running intervals are wall state, not measured CPU. A partial or evicted
+trace cannot explain a historical stall. Snapshot table capture runs on the
+same Engine owner as SEND; client queue probes run outside that owner and can
+contend with client admission. ACK drains may independently acquire pool locks.
+
+Lifecycle runtime probes are asynchronous node-local reads, not snapshots at a
+ticker instant. Each batch retains only its client request start/end interval,
+after concurrency admission, against the existing clock. An all-missing result
+wholly before `QuietNotBefore` still fails `premature_absence`; one wholly inside
+the original quiet window may qualify. A read crossing either quiet boundary
+cannot qualify and must obtain fresh evidence without extending any deadline.
+Its absence fact still detects an unapproved reload. Batch timing stays bound
+to its own candidates and proof updates remain atomic across all three nodes.
+Reheat approval uses a fresh request cut; the worker checks its actual admission
+before the due time, so a timely successful approval is not invalidated solely
+by a late control response. A constructed clock-race reproduction does not
+establish the cause of an older cloud failure lacking candidate/time evidence.
+
+`RetryAttempts` counts registered retry attempts, not distinct retried messages.
+Explicit product first-attempt failures still subtract driver-local admission
+failures. Worker protocol v11 adds known-deadline registrations, resolved first
+results, and confirmed observed-late timeouts, with
+`timeouts <= resolved <= deadlines <= first_attempts`. Only the original
+attempt's first clocked transport ACK/error resolves deadline evidence. Local
+admission errors are excluded from confirmed timeouts; missing responses,
+invalid clocks, cancellation and receipt expiry leave unknown coverage.
+Always expose `deadlines - resolved`; zero confirmed timeouts with a coverage
+gap does not prove all first attempts met their deadline. Retry counts and
+explicit failures cannot substitute for or be summed with this lower bound.
+No new timeout-rate gate is introduced. Fixed attempt slots and bounded late
+receipts retain evidence without an unbounded message history.
+The lifecycle hot attempt wait is configured independently as
+`thresholds.latency.hot_attempt_timeout`: current Formal runs use two seconds
+for each hot attempt, including retries. Cold attempts retain their five-second
+wait. Hot P99 remains 400ms and P999 remains 1s; first-attempt timeout counts and
+latency breaches therefore describe different boundaries. Legacy zero/missing
+budget inherits its original P999 only for diagnosis or custom non-formal profiles;
+it cannot select a current Formal run. Reports retain the explicit budget and
+configuration digest, and archived one-second results keep their original meaning.
+Worker protocol v12 adds closed under-delivery emitter codes 37–46 without
+changing the five evidence-example fields, original numeric units, 100ms dispatch
+or five-minute eligibility semantics. Historical code 27 has unknown emitter;
+new branch evidence still cannot prove a scheduler pause or server-pressure cause.
+Worker-evidence v2 carries the appended vocabulary; terminal readers retain v1's
+original 1–36 range. Full snapshot/status capture is bounded at 256 KiB and
+three-worker terminal evidence at 1 MiB. The earlier 8/16 KiB local capture caps
+could reject legal retained samples; that collection defect alone does not
+explain an engine under-delivery event. Threshold v2 remains unchanged; current
+reports use v8 to retain the native rolling latency gate independently.
+Worker protocol v13 / worker-evidence v3 appends CONNECT codes 47–53: their Value
+is a closed kind (0 unknown, 1–10 fixed kinds), except rejection's recognized
+protocol reason (0 unknown). Legacy code 30 and all previous units stay unchanged;
+readers retain v1/v2 vocabularies. Handshake fingerprints hash actual public
+ClientKey plus ClientTimestamp; fresh benchmark clients distinguish attempts,
+while generic same-packet duplicates remain ambiguous. Anonymous owner-route
+digests and terminal RPC references link failure evidence without raw identities
+or an invented first-caller parent for shared physical recovery.
+Direct transport ACK verification can precede its Engine-owner callback. Retry
+registration and owner terminal decisions must therefore share the Verifier
+send lock with completion. Only its retained exact registered positive ACK may
+be reconciled through the existing owner ACK settlement; missing pending state
+or an invalid receipt cannot skip a failure. The eventual queued ACK must not
+repeat verification, latency counts, correlations or lease release.
+Strict Verifier terminal recording returns a direct product TerminalSend
+VerificationError after mutation. Stop cleanup must consume exactly that result
+before release; unknown, wrapped or generator errors remain harness failures.
+This distinction cannot erase a product failure observed before Stop.
+
+The lifecycle Engine retains one generation-owned advance across slices of
+32 total work items and frozen FIFO prefixes of at most 32 commands. Its time
+cut and total maxWork budget remain fixed; SEND-based Gosched accounting is
+independent. Snapshots may observe partial logical progress. A time transaction
+releases stepMu only after caller postprocessing and its accepted logical job
+both finish. Job registration shares the lifecycle admission fence; Stop joins
+these jobs before closing the dispatcher. An ordinary inter-slice owner barrier
+does not prove a logical job has joined.
+
+`WK_CHAT_LIFECYCLE_DRIVER_ADMISSION_DIAGNOSTICS=1` requires the explicit driver
+diagnostic opt-in and retains at most16 anonymous SDK-start/code38 prefixes per
+generation. Queue-offer to executor pickup, pickup to command offer, and offer
+to owner handling use a separate monotonic probe; they are not CPU, pure queue
+time, or additive parts of the native due/fresh clock. Unknown clocks remain
+unknown. The final sidecar keeps its64KiB cap and existing owner/yield evidence;
+enabled diagnostics require same-source v15 peers.
+
+Channel append eligibility partitions must preserve input cardinality and order
+with disjoint active/inactive ownership. A nil active slice cannot indicate
+whether filtering has begun: a leading invalid item leaves an empty prefix.
+Only the first invalid item copies the preceding valid prefix; items rejected
+at eligibility cannot re-enter Appender or post-commit effects. Future/reservation deduplication
+and a clamped writer-state counter do not prove aggregate ownership is balanced.
+
+Presence activation errors expose fixed phases while preserving `errors.Is/As`,
+RPC status, rollback and retries. Remote RPC status does not carry source phase;
+registration/commit authority logs therefore emit a closed phase and numeric
+fence target without raw errors, UID/session identities or tokens. Endpoint
+lookups do not emit this event. A generic benchmark CONNECT failure alone cannot
+distinguish rejected CONNACK from EOF; correlate preserved server auth evidence.
+Recovery's first Directory read and missing-proof query are separate reads.
+Concurrent installation can make the latter empty: reread the same exact target
+and preserve its error/cancellation rather than returning the stale first error
+or treating an empty set as successful offline proof. Only groups with joined
+flights may have outcomes replaced after work admission/completion; a cold
+sibling cannot retry or overwrite another group's failed readback. Fixed
+recovery admission/provider/validation/install/readback phases preserve existing
+error-family normalization, wire status, caller deadlines and admission bounds.
+
+Presence reconstruction shares a two-second cooperative admission/owner-read
+deadline, with at most one second per owner across every page and legacy fallback.
+The original parent can expire earlier and remains authoritative for final
+membership/fence validation. A spent read-chain budget is never stale-owner
+absence proof; only calls already covered by every owner can retain their result.
+All irreversibly failed original calls stop later owner reads without a retry.
+Cancellation does not reclaim result credits or join ownership before the actual
+reader returns. These internal policies do not change CONNECT's configured
+activation deadline or chat-lifecycle correctness/latency gates; they do not
+establish Linux capacity or explain a cloud scheduler stall.
+
+Legacy presence recovery reads Controller-local snapshots and owner-local
+online indexes. Full mode commits rare G/M claims through Controller Raft and
+checks actual Slot authority; warm lookups and touch forwarding use published
+local gates and add no per-SEND Controller transaction.
+Its owner-call interval includes encoding, RPC and decoding unless separate
+evidence proves a narrower phase. Shared recovery execution has no single
+caller trace parent; a provider failure's physical-round timing cannot be
+reported as the caller's exclusive delay.
+Direct local Register/Commit can bypass node RPC rejection logs. The existing
+gateway activation-error wrapper projects the same immutable provider evidence
+through an optional data-only capability into its original auth-failure log.
+Both adapters share one formatter; plain remote status carries no such evidence.
+Gateway accepts at most 32 extra fields and omits larger groups whole. This does
+not add a second event, alter the error chain, or turn unknown stages into zero.
+
+Node RPC services retain independent FIFO/concurrency budgets; shared executor
+capacity is derived from their sum. The transport label `presence owner action`
+names the whole owner service, including action opcode 7 and reads 9/10/11.
+Its timeout total cannot identify which opcode failed. Service-wait histograms
+are observed at handler entry and omit requests canceled while queued; a low
+mean cannot rule out queue residence for those missing requests.
+
+Remote presence-owner service 14 uses one fixed connection slot per peer:
+default key 17 modulo the default pool of 16 selects slot 1. A 16-connection
+pool does not spread that service across all connections. Pull/PullBatch also
+select slot 1, but default native quorum replication uses service 86/key 89,
+slot 9; its nonnil QuorumLog disables the ordinary follower-pull loop. Static
+collision is not evidence that Pull traffic caused a production timeout.
+A controlled real-TCP response-reader gate can time out a same-connection owner
+while another slot succeeds; a held separate-service handler alone did not.
+This does not establish the actual R14/R16 cause or reproduce R14's opposite-
+direction 188ms request-full-frame gap. See the archived, manually reproducible
+[frame observation](../reports/2026-10-27-rpc-frame-observation.md).
+
+`service_queue` begins immediately before Enqueue, after TrackInbound. It can
+include admission locking, FIFO/service-token wait, executor handoff, worker
+bookkeeping and cancellation processing. Ending without a handler span does not
+prove the request occupied the FIFO throughout or exhausted the service limit.
+The queue watcher stops at dequeue; later pump/worker checks still reject expired
+work. A caller deadline requests cancellation rather than forcing the diagnostic
+span to end at that instant. Correlate exact physical RPCs and executed subphases;
+sparse zero gauges and unrelated authentication timestamps are insufficient.
+
+RPC completion uses one request-owned candidate/result and send-success gate.
+The reader finishes copying/decoding before committing deadline eligibility;
+an already committed timely candidate survives a delayed caller, while Send
+failure retains its original precedence. Genuine expiry, explicit cancellation,
+remote errors and connection shutdown remain separate outcomes. The pending
+index retains copy-in-progress ownership and removes only the matching owner;
+shutdown fences registration, then settles detached owners outside index locks.
+Normalize deadline arithmetic to a local monotonic reference without renewing
+the caller's budget. No new per-request goroutine or timer is required.
+The receive `Notified` boundary now denotes candidate commit rather than the
+old pre-buffered-channel-send point; earlier trace samples keep their original
+meaning. Local completed receipt is not proof of remote business success.
+This consistency contract does not establish the cause of an unsampled provider
+failure or renew an enclosing decode/usecase budget.
+Allocation counts alone do not describe the owner's byte cost; account for
+notification storage and allocator classes on unsampled paths. The
+[assessment](../reports/2026-10-25-v3-gate-v2-readiness.md) retains the measured
+fixture costs separately from throughput and capacity claims.
+
+Bound, declared server RPC observations may add one fixed 16-point dispatch
+sidecar outside the 32-span budget. Its mask distinguishes measured zero from
+unknown; offsets share that server Trace's monotonic origin. Concurrent enqueue,
+worker and expiry owners form a partial order, not a timeline sorted by point
+index. Finish freezes detached values and late points remain unknown. The planned
+effective queue deadline is separate, can precede the origin or exceed a healthy
+sample's duration, and is not an observed wait. A handler terminal path means
+dispatcher exit into the handler, not business success. Nil/unbound/client,
+unselected and unknown-operation paths do not allocate a dispatch recorder.
+The nullable pointer still enlarges unsampled request owners; struct growth is
+not its allocator-class cost. Measured fixture results belong in the linked
+assessment, not a throughput or RSS guarantee.
+
+For the pinned Go 1.25.11 execution-trace profiles, scheduler samples use the
+entering event's `Event.Stack`. For unblock/create entries this is the waker or
+creator's stack, not necessarily the delayed goroutine's; initial status-stack
+events can instead carry the target's stack. The pinned `cmd/trace/pprof.go`
+filters stackless transitions before updating its state map, including normal `GoStart` exits
+from runnable. Skipping an exit can leave an interval open until a later
+stack-bearing transition; exported weights are not exact contiguous waits.
+The pinned `cmd/trace/main.go` can export a usable prefix after a later parse
+error, so `trace -pprof` exit 0 does not certify a clean parse to EOF. Exact state
+analysis must process all target-goroutine transitions, require reader EOF, and
+report trace-edge censoring and continuity errors. These are Go 1.25.11 source
+semantics, not a claim about other Go versions. Multi-goroutine wait totals are
+neither CPU time nor a physical capture duration; idle network and worker waits
+do not prove RPC saturation. Preserve original profile outputs and verdicts.
+
+Selected server RPC samples may retain a trusted registration's fixed uint8
+operation declaration before service enqueue, including queue cancellation or
+business admission rejection. This header-only classification is not full-body
+validation and never changes request cancellation or admission. Zero/absent is
+unknown. Unselected, recorder-dropped and unregistered-service paths do not call
+the classifier. A client sample has no independent operation declaration; only
+its exact connection-generation TraceID/service pair may inherit the matched
+server declaration during analysis. SID14 declarations are restricted to
+7/9/10/11. The optional callback borrows bytes without retaining them and must be
+bounded, nonblocking and concurrency-safe. No operation metric label is added.
+
+Storage wait metric names require source interpretation. RuntimePressure's
+`message_commit` queue-wait observation currently includes the whole Submit,
+not pure coordinator queue residence. Native quorum `store_append_wait` includes
+local/peer completion and reactor publication. Physical batch commit, native WAL
+fsync and independently sampled replication stages have different populations;
+their means cannot be subtracted or added as one request's critical path.
+Commit request `Partition` selects a shard; it is not a complete write set.
+Message batches can span Channels while naming only the first, and checkpoint
+partitions add a suffix. It cannot prove that two physical groups are independent.
+Recovery-seal sequence/epoch publication and ambiguous-error fencing currently
+join synchronous Commit; asynchronous durability needs an explicit design rather
+than simply releasing that lock early. Pebble v2.1.4 marks ApplyNoSyncWait as
+experimental; it is not an established replacement for this contract.
+Native physical-batch CommitWait combines sequence publication and WAL completion;
+NativeTotal excludes the outer engine seal lock and some Apply preprocessing.
+Subtracting those aggregate means cannot isolate seal waiting or pure fsync.
+In Pebble v2.1.4, WALQueueWait is an unpopulated zero field, distinct from an
+absent sample but not proof of no WAL queueing. Message coordinator ownership
+retains Channel locks/pins; it does not by itself prove all global index,
+checkpoint and MQTT dependencies are isolated across physical batches.
+Pebble v2.1.4 treats a native commit-pipeline error as fatal. WAL-sync failure
+tests must retain that logger behavior in an isolated process; a no-op fatal
+logger does not model a recoverable production Commit error. Native visibility
+can precede synchronous completion, so a successful Get is not a durability ACK.
+
+Channel-authority SEND RPC 21 observes submission and Future waiting separately.
+Sampled Futures retain only a trace reference through writer preparation and
+their first selected append effect; shared effects must not copy the first
+caller's trace or outcome onto siblings. The post-first-append interval ends at
+the whole original Future and can include ordered completion or other accepted
+work. It is not pure publication, fsync or scheduler time. Caller cancellation
+and trace completion cannot cancel accepted runtime work; MaxSpans remains 32.
+Backend append phases use an independent context observer, never the first
+caller's Trace or context. Original active items map through idempotency
+deduplication to each unique storage index and every selected sampled owner;
+retry indexes project that map, excluding owners whose items already recovered.
+Aligned item outcomes are consumed synchronously. Missing cardinality stays
+unfinished. Metadata resolve/apply and runtime append are distinct; runtime
+reserve/submit/Future-wait phases nest inside runtime append and are not additive.
+
+Pebble v2.1.4 charges writable and recycled memtable arenas against its block
+cache. A 128 MiB cache with one active and one recycled 64 MiB memtable cannot
+retain ordinary blocks. The DB engine therefore treats CacheSize as read
+headroom and sets combined capacity to R + (T + 2) M, with write-stop threshold
+T = 4 unchanged. The two extra allowances cover mixed-size rotation after the
+stall check and one recycled arena; checked native-int arithmetic rejects
+overflow before opening. ReadOnly uses the same policy because WAL replay can
+retain memtables. This does not bound RSS or guarantee headroom under arbitrary
+iterator pins, large flushable batches or replay. Default message/meta capacities
+are 512/320 MiB (576 MiB more combined capacity per node); measure resident memory
+as well as throughput. Raft's separate Pebble adapter does not use this policy.
+Native `MemTable.ZombieSize` can underflow while a large flushable batch is
+queued. Export arena reservations by adding `Size + ZombieSize` in unsigned
+arithmetic from the same snapshot, reversing Pebble's subtraction exactly.
+This includes active/recycled/reader-pinned arenas, excludes flushable-batch
+backing reservations, and must not be interpreted as total storage memory.
+
+Permission-read cohort busy errors may carry an immutable rejection-time snapshot
+of satisfied guards (owned calls=2, owned bytes=4), retained
+occupancy and the rejected call's conservative byte reservation. Capture all
+satisfied bits under the ownership lock; keep error text, errors.Is and
+SystemBusy replies unchanged. Existing gateway warnings omit these fields when
+unobserved, including receiver busy and oversized inputs rejected before copying.
+Active cohort occupancy remains context; saturation alone queues within the
+retained budget instead of rejecting. Bit 1 describes the earlier active-cohort
+rejection and is reserved for reading historical observations. The snapshot is
+not a receiver/RPC queue measurement or allocator/RSS usage.
+
+Ordered submission timeout warnings may expose `submissionTimingsPresent` and
+queue, route and pre-callback durations for the same original job. Queue starts
+after reservation; route covers the joined sender call, and pre-callback includes
+earlier callbacks in that execution batch. Admission/copy work before reservation,
+selected-to-sender assembly, diagnostic attachment after the pre-callback snapshot
+and the callback itself remain outside these phases;
+their sum is not the entire submitter duration or a CPU/storage measurement.
+Absent observations are not zero. Timestamp capture adds bounded per-job work,
+while only timeout results allocate error wrappers; original errors and ownership
+through callback return remain authoritative.
+
+Local storage-overlap capture emits fixed scan-failure reasons to stderr.
+Missing inventories still invalidate qualification even when metrics are valid;
+scan limits, original exit outcomes and missing-evidence decisions remain authoritative.
+
+Delivery publishes pending ACK counts while holding its ACK mutation lock. The
+Top ACK-count observer must use independent atomic publication instead of the
+shared Top ingestion/control mutex; snapshots and clones must retain the real
+current count, including reset-to-zero, without rewriting historical samples.
+This observability constraint does not change ACK identity/order or prove that
+message-loss and throughput acceptance gates are satisfied.
+
+Gateway actor-ready queues deduplicate pending connections but have no fixed
+item-admission limit. Their initial slice capacity is allocation only; publish
+capacity zero and the real depth. Do not clamp depth or relax benchmark parser
+guards to conceal a mismatched metric denominator. This does not prove message
+loss or performance is repaired.
+
 Person-directory projection must emit one membership for a self-channel and two
 for distinct participants. Duplicate UID/channel identities reject the complete
 physical-Slot membership command, leaving MQTT inbox preparation pending and
@@ -98,6 +640,31 @@ the existing projector after an upgrade.
 - Channelappend writer activation must pass through the dedicated dispatcher; callers or append/effect workers must never block while submitting back into the bounded advance pool, or saturated advance/append pools can form a cross-pool deadlock.
 - Conversation-active cache churn may evict clean rows during memory-only admission; dirty persistence stays exclusively on periodic, pressure-woken, or handoff flush workers.
 - Local Cloud Analysis should use the run's Cloud View `RemoteAddr` as a best-effort same-destination egress hint; transparent routing can give public echo services another IPv4. Keep pinned-TLS MCP health authoritative and preserve the echo fallback for runs without Cloud View.
+Person-directory UID projection and source completion both use at most ten
+supervised proposals per call. Independent physical Slots overlap; each call
+joins all submitted proposal calls and preserves aligned per-task failures.
+Success requires durable completion; cancellation retains the existing possibly
+unknown durable outcome and must not be described as rollback or a durable join.
+The projector's 512-task pressure gauge includes queued and executing tasks;
+it is not the complete durable backlog or the number of executing workers.
+
+Slot Ready persistence may expose another Ready on Advance. A scheduler pass
+must still give queued proposal/read controls a turn before requeueing; waiting
+for replication to become idle can delay controls through an entire Ready chain.
+This does not relax persistence, snapshot/configuration or fresh-read apply fences.
+
+Concurrent SEND permission callers collect for at most 5 ms before sealing a
+fresh read. Idle one/two-fact calls remain immediate. When all 64 collecting or
+executing cohorts are occupied, original callers wait in FIFO order within the
+same 1024 owned-call and 16 MiB credit limits, without a worker or timer per
+waiting caller. A released execution position seals an already-waiting prefix
+of at most 64 calls/4096 inputs before a new fresh barrier; it does not wait to
+fill or reuse completed facts. Pending cancellation removes its reservation;
+selected callers retain credits until their physical read joins. Close fences
+admission, resolves pending callers, and joins all selected owners before their
+dependencies close. These credits are conservative owned-data reservations, not
+an allocator or RSS bound.
+
 
 Keep only stable, cross-module facts that prevent incorrect designs or unsafe
 operations. Repository rules belong in [AGENTS.md](../../AGENTS.md), domain terms
@@ -110,11 +677,24 @@ specification, runbook, report, or module documentation; link to them when neede
 
 ## Cluster and authority
 
+- Manager Channel `status` is the durable lifecycle; `runtime_status` observes
+  residency on `runtime_node_id` (the current Channel Leader). Idle eviction
+  leaves lifecycle metadata intact. List and exact-row observations must never
+  activate or repair runtimes. Unavailable or mismatched evidence is unknown,
+  not inactive; optional message tails use only live committed HW or the cold
+  durable checkpoint, never an uncommitted LEO.
+
 - MQTT aggregate storage counts one original plus reserved future replay body per
   protected source on each storage replica, independently of Session quotas.
   Funding covers all voters/learners before original dispatch; capacity receipts
-  never vote for durability. Startup/restore debt closes admission until every
-  storage node registers. Cancellation and retirement require exact durable
+  never vote for durability. A prepared follower can still lack a quorum-committed
+  original; subsequent funding must report the exact log gap before rejecting
+  its unresolved ticket, preserving the old charge until normal repair arrives.
+  Startup/restore debt closes admission until every
+  storage node registers. Each node's write-readiness probe publishes its own
+  reconstructed debt before product admission, without depending on the health
+  timer. Registration alone neither grants growth nor requires free capacity;
+  full/lowered limits must not strand accepted responsibilities. Cancellation and retirement require exact durable
   evidence, including unknown outcomes. This is logical responsibility capacity,
   so operators still need WAL/compaction/metadata disk headroom. Only typed native
   controls are exempt; ordinary SyncOnce flags grant no exemption. See
@@ -152,8 +732,10 @@ specification, runbook, report, or module documentation; link to them when neede
   persisted Controller count; changing this setting does not resize them.
 - Slot Raft randomizes election waiting from `ElectionTick` through
   `2*ElectionTick-1` ticks. Defaults (50 ms, 40 ticks) therefore allow 2–3.95 s
-  before campaigning; failover tests must cover this window plus bounded voting
-  and durable-apply time rather than treating three seconds as an upper bound.
+  before each campaign. Two surviving candidates can split a vote; failover
+  fixtures allow a second election window plus bounded voting, route publication
+  and durable apply. Runtime leader IDs alone do not prove proposal routing has
+  converged; retain the newer-term proposal and both survivors' applied proof.
 - Node snapshot application serializes watches and readiness probes, rejecting
   older logical revisions before maintenance, placement or task side effects.
   Watch notifications trigger a current Controller read rather than replaying
@@ -206,6 +788,27 @@ specification, runbook, report, or module documentation; link to them when neede
 
 ## Message durability and recovery
 
+- **The distributed log sequence number is `message_seq`** (maintainer rule,
+  2026-11-09). Log indexes and message sequences are one numbering. Every
+  Channel log index must be a real message, so authority, control or
+  replication bookkeeping must never occupy a log index. The current-term
+  authority barrier violates this and is being replaced by a durable
+  per-replica authority promise stored in the Channel's message-DB system
+  space, outside the log
+  (`docs/superpowers/specs/2026-11-09-log-sequence-is-message-seq-design.md`).
+  MQTT internal proposals (manifest versions 4–6) also violate it and block
+  MQTT leaving preview. Gaps already present in historical data are not
+  repaired.
+
+- Quorum completion does not join every trailing-voter callback. Sequencer
+  Release must retain exact repair authority until admitted peer callbacks and
+  pending follower repairs finish, then remove the retired identity. Peer
+  flight alone is insufficient: terminal callbacks own the item budget until
+  return. Order retirement with reinstall, including the same authority ID.
+- Channel-scoped Manager message pages and tail reads use the routed committed
+  Channel leader path. A lagging or non-hosting ingress is not message-history
+  authority; routed failures must not fall back to its local store. Global
+  latest-message inventory remains a separate node-index fanout.
 - Persistent SENDACK requires the exact proposal to be crash-safe locally and on
   an intersecting voter write quorum. Learners do not vote. Never acknowledge
   before synchronous durability or expose message append `NoSync` as configuration.
@@ -213,16 +816,34 @@ specification, runbook, report, or module documentation; link to them when neede
   nothing was written. Retry with the original message identity. Raw idempotency
   indexes may include uncommitted proposals; success requires an exact payload
   and identity match in the current Leader's committed history.
+- Controller Raft durability is the WAL alone: one fsync per Ready. `meta.json`
+  and voter `cluster-state.json` are checkpoints that recovery replays the WAL
+  over (every v3 version does). Any code that releases WAL history must first
+  checkpoint both to at least the release point, so even pre-beta.20 recovery
+  never needs a deleted entry. Issue #1098.
 - Failover preserves every observed suffix until exact chain evidence resolves
   it. Highest LEO, stale HW, or an unavailable replica cannot authorize truncation.
   Recovery converges compatible prefixes through bounded append-only repair,
   obtains fresh quorum proof, and writes a current-authority barrier before
   admitting writes. Installing authority under a migration fence does not clear it.
+- A dead Channel leader must never stay hidden behind an active migration task:
+  failover is itself a migration task, one per Channel. Unpromoted replica
+  replacements abort and roll back their learner; a promoted one
+  (VerifyMembership) only completes through the ordinary fence-clear command,
+  because its membership change is committed. Issue #1077.
+- Manager `/manager/messages?channel_id=` reads node-local Slot metadata and
+  Channel storage. A node outside the Slot or Channel replica set returns 404 or
+  stale history; E2E history proofs use routed `/channel/messagesync`.
 - Committed reads use current authority and recovered quorum HW. Cold or stale
   runtimes require bounded authoritative recovery; local `HW == LEO` alone proves
   nothing. Authority, corruption, and I/O failures must not become empty or
   successful partial history. A zero committed frontier is handled before a
   storage API whose zero maximum means unbounded.
+- An incomplete or unavailable Channel recovery proof is typed `ErrNotReady`
+  at `DurableQuorumLog.Install`; ordinary history reads return structured
+  HTTP 503 `code=unavailable` until recovery completes. Local probe storage
+  failures, invalid proofs and invalid authority keep their original error
+  classification. Clients must not infer retryability from error substrings.
 - Controller and Slot snapshot restore starts from snapshot data, then replays
   committed entries after the snapshot index. A later stored applied watermark
   must not skip replay. WAL recovery may repair only an incomplete physical tail
@@ -312,10 +933,32 @@ specification, runbook, report, or module documentation; link to them when neede
   messages, not a separate durable conversation row or message-time projection.
   `user_channel_membership` stores join/read/delete boundaries, activation,
   tombstones, and source version; CMD membership uses a separate directory.
-- Steady-state SEND performs no recipient membership writes. The first persistent
-  person SEND durably admits a generation-fenced source projection task; bounded
-  asynchronous work establishes both UID memberships. SENDACK does not guarantee
-  immediate directory or history visibility. Deletion fences delayed projection.
+- Steady-state SEND performs no recipient membership writes or extra directory
+  RPCs: it reads Ready and runtime epochs/route in the same authoritative permission
+  snapshot. The final append revalidates that exact route through the existing
+  fresh metadata barrier; retries, queued batches and node request version 4
+  preserve the proof, and replacement generations require a new invocation. Ordinary
+  persistent person SEND waits for both UID memberships and generation-fenced
+  source Ready before append (issue #1066). Cold tasks dispatch directly to the
+  source leader through bounded RPC 109; its eight executions share a 32-request
+  receiver budget, and queue time consumes the original four-second deadline.
+  This absorbs multi-ingress bursts without unbounded waiters or retrying appends.
+  Origin batches keep collecting to their 32-item target while all eight
+  executions are busy; timer expiry alone must not freeze a sparse backlog.
+  If a source task is already gone, capture its completed generation through
+  a storage snapshot: the Channel cache can still expose Pending across task
+  deletion/cache publication. Only the final fresh Slot snapshot grants Ready.
+  Periodic scans remain recovery. Pending
+  work preserves its original CommittedTail and user visibility/tombstone state.
+  Timeout/overload before preparation completes cannot append that invocation.
+  Peers must support RPC 109 and append request 4. New callers fail closed against
+  unsupported peers; older callers retain their old semantics until upgraded. Ready withdrawal on deletion/restore prevents cross-request reuse.
+  This removes false-empty first-message reads, not legitimate read-route 503s.
+- HTTP 200 alone is not durable message success: inspect reason and message_seq.
+  Ordinary persisted success acknowledges quorum durable append. Effective
+  NoPersist is online-only (including top-level NoPersist overriding header zero),
+  and SyncOnce has separate CMD discovery semantics. Person channels derive their
+  two canonical UIDs automatically; subscriber_add is not a repair mechanism.
 - Member add/remove changes subscribers before UID memberships/tombstones.
   Partial failure is returned for idempotent caller retry. Valid non-tombstoned
   membership authorizes ordinary history without rechecking subscribers; reads
@@ -325,10 +968,35 @@ specification, runbook, report, or module documentation; link to them when neede
   activating Channel runtimes or confirming quorum: failed SENDs can appear and
   previews can regress after failover. Any attempted read failure aborts the page;
   clients retain data and retry the original request/cursor.
-- `activated_at` records explicit navigation/hide priority, not last-message time.
-  Legacy sync sorts its bounded candidates by activation, string Channel ID, and
-  type. Canonical list uses its encoded directory cursor; only `done=true` ends a
+- Personal `/channel/whitelist_add` writes the owner's permission list, ensures
+  both canonical person Memberships through the same generation-fenced directory
+  used before SEND, then updates only the whitelist owner's `activated_at`.
+  Reverse addition activates the other user separately. Duplicate peers are
+  prepared once; repeated calls refresh priority without resetting join/read/
+  delete boundaries. Group lists, denylist, whitelist replacement and removal
+  remain ACL-only. Partial failures return an error; retry completes preparation
+  and activation even if the ACL entry already exists. No new durable format
+  or Raft command is required, and empty-conversation display is unchanged.
+- `activated_at` records explicit navigation, personal whitelist addition and
+  unread-action priority; hide clears it.
+  Setting or clearing unread advances the badge when needed, then activates with
+  existing cluster commands. An already-current badge still activates. A failed
+  activation after a committed read advance returns an error; retry must finish
+  activation without regressing that read position. Missing/removed memberships
+  and deleted Channels remain no-ops; activation never reveals hidden history.
+  Legacy sync sorts by activation; zero-activation person conversations precede
+  other zero-activation types, then string Channel ID and type break ties.
+  Canonical list uses its encoded directory cursor; only `done=true` ends a
   pass. Clients own pinning and final display order.
+- Legacy sync retains at most 1,000 directory candidates. Zero-activation persons
+  take priority before this limit, so metadata-only paging can pass the first
+  1,000 raw memberships without changing the stored index or canonical cursor.
+  Retained candidates and hydration remain bounded; the shared five-second
+  deadline fails incomplete scans without a partial array. After pagination and
+  unread/type filters select `N > 0` Channels, it bounds each recent-message
+  query by `min(msg_count, floor(10000 / N))`; the record budget reduces message
+  depth without dropping selected Channels. `msg_count <= 0` still returns an
+  empty array. Base/stream payloads exceeding 32 MiB still fail the whole request.
 - `read_seq` is a monotonic badge boundary, not a pull cursor or read receipt.
   Badge calculation also uses the user's committed sender sequence and excludes
   SyncOnce recovery positions. A bounded Channel storage proof may reuse complete
@@ -427,6 +1095,20 @@ specification, runbook, report, or module documentation; link to them when neede
   or write-fenced: an ISR replica may hold the anchor while its HW still lags.
   The hint carries exact placement, no caller HW, and grants no recovery proof.
 
+- MQTT reclamation-index backfill commits a bounded Raft write and uses the
+  remaining scan-turn deadline; the 250 ms discovery timeout is for reads.
+  Late or canceled build receipts cannot certify coverage or dispatch work.
+  The builder first uses a fresh authoritative kind-23 read: existing coverage
+  or an empty primary table in that same snapshot avoids a Raft write. Empty
+  evidence is not persisted; later rows still need coverage, and corrupt
+  certificates/indexes remain errors. This prevents empty-Slot startup backfill
+  from competing with first-message preparation on the shared durable apply path.
+- MQTT recovery tests must wait for both the committed anchor journal and the
+  published log frontier before comparing content-import side effects. Durable
+  journal visibility can precede in-memory LEO publication. Long recovery
+  fixtures must renew live Owners through the existing lifecycle APIs; elapsed
+  test setup or cold 256-hash-Slot index discovery cannot stand in for renewal.
+
 - The [MQTT IM access design](../specs/mqtt-im-access.md) defines the approved
   target contract; the default-off product listener now has single-node and three-node process interop coverage. Complete durable/Will/restore/scale acceptance remains pending. MQTT Session subscriptions are separate from IM
   membership; protocol ACKs are separate from read state; delivery obligations
@@ -490,7 +1172,8 @@ specification, runbook, report, or module documentation; link to them when neede
   results independent of Raft apply grouping. The retained parent prevents old
   child recreation; source tombstones and detached Wills remain separate. The
   completion marker proves no owner isolation or shared-content GC. Discovery uses table-22
-  index 3 and read kind 23, rejecting missing/incomplete System-1 coverage.
+  index 3 and read kind 23. Nonempty primary tables require complete System-1
+  coverage; a missing certificate permits only snapshot-proved primary emptiness.
   Command 76 backfills at most 64 historical rows and its cursor atomically;
   ordinary writes maintain eligibility behind the cursor. Matched writers are
   required. The shared consumer cohort now builds coverage and schedules one
@@ -597,7 +1280,10 @@ specification, runbook, report, or module documentation; link to them when neede
   Preparing/Removing before projection and accepts only exact intent receipts.
   Resume preserves generation/operation; replacement preserves cursors. Counts
   use bounded pages plus parent revision CAS. Parent cancellation is checked
-  synchronously, not only through asynchronous propagation. Projection receipts
+  synchronously through nested subscription/projection/source scopes, including
+  the original caller; each ancestor retains its own Owner gate and deadline.
+  A private scope pointer carries cancellation ancestry without copying business
+  context values or granting authority. Projection receipts
   require a real distributed implementation; controlled test receipts are not proof.
   The [Session usecase](../specs/mqtt-session-acquisition.md) verifies device
   credentials without WK conflict actions, isolates the exact old owner, rereads
@@ -1047,8 +1733,9 @@ specification, runbook, report, or module documentation; link to them when neede
   reads; TTL applies only to auxiliary membership facts. System identities and
   plugins cannot bypass bans. Explicit policy writes are atomic, versioned and
   independent; credential/ordinary metadata writes preserve them. Format 2
-  requires matching binaries and new/imported data; no old-data migration is
-  included. Cross-ingress, non-replica, leader loss and isolated-leader rejection
+  requires matching binaries. Registered format-1 data now upgrades before
+  startup through verified cold backup and resumable conversion; mixed binaries
+  remain unsupported. Cross-ingress, non-replica, leader loss and isolated-leader rejection
   and single/three-node restore have process-level evidence. Real plugin processes
   also verify bans, restricted hook mutation and the in-flight boundary. The PDK
   SendResp has no reason field: rejected SENDs return RPC errors with public
@@ -1216,7 +1903,7 @@ specification, runbook, report, or module documentation; link to them when neede
   alone cannot prove admission success. Pressure evidence must separately retain
   the permission admission/busy histogram count delta. The 5,000-channel
   diagnostic has reproduced these rejections; sustained qualification is pending.
-  Admission now permits at most 64 executing and 1024 waiting envelopes, with
+  Admission now permits at most 128 executing and 1024 waiting envelopes, with
   queued undecoded bytes capped at 16 MiB. Every concurrent send issues its own
   envelope, so the waiting count must cover a full worker burst (256 unpaced
   senders overflowed a 16-slot queue at 500 SEND/s in CI). Waiting precedes
@@ -1238,6 +1925,11 @@ specification, runbook, report, or module documentation; link to them when neede
   asynchronous effects; its cursor is only a progress hint, and losing it may
   duplicate replay. Delivery, RECVACK, webhook completion, and business execution
   are not implied by SENDACK.
+- SENDACK metrics retain the fixed `system_busy` reason for bounded admission
+  pressure. Incomplete online-delivery warnings carry exact uint64 `messageID`
+  and `messageSeq` from the immutable plan; these identities never become metric
+  labels. A matched warning explains terminal delivery failure, not lost durable
+  storage or a confirmed root cause.
 - Gateway receive ACK and session-close feedback use the Online Delivery
   runtime FeedbackHandler directly. App binds the optional port; gateway owns
   frame mapping and the runtime owns exact-session ACK cleanup. The temporary
@@ -1246,9 +1938,90 @@ specification, runbook, report, or module documentation; link to them when neede
   routes are volatile, UID-authority-fenced projections; concrete sessions remain
   owner-local. Authority changes require bounded reconstruction before an empty
   route can be treated as offline, never a scan of every session.
+- Legacy cold presence recovery coalesces UID proofs by the five-field distributed
+  identity, excluding local revision/AuthorityEpoch counters. Sixteen caller-owned
+  cohorts bound retained keys to 8,192 and owned UID clones to an independent
+  128 MiB (32 MiB per new subset), matching the node-wide 16-round owner-read
+  gate; these byte budgets do not describe all presence/RPC heap.
+  The original 512-UID/256-target page fits maximum 65,535-byte stored identities.
+  Larger arbitrary lookup strings can now remain explicitly not ready. Quota
+  waits hold no partial keys; owned proofs publish/release before joining old
+  flights. Successful completions require a fresh Directory read, so FIFO
+  eviction remains unknown, never fabricated offline. Failed completions can
+  directly propagate their typed failure. Follower cancellation is isolated;
+  canceled leaders leave live followers typed not-ready under the existing outer
+  retry policy.
+- Presence Controller format 2 commits against a frozen semantic member/voter
+  cut instead of unrelated logical revisions. It includes removed tombstones
+  and exact addresses, join states and roles. First activation alone may start
+  with zero M/stamp, under the existing one-way node lifecycle, non-reusable
+  NodeID/endpoint and external drain contract; it does not certify pre-upgrade
+  removed-owner drain or arbitrary pre-activation raw-state ABA. Once active,
+  every semantic roster mutation advances persisted high water. A stamp newer
+  than M keeps old G closed even when the roster returns to its previous value;
+  Ensure compares observed M/stamp and commits a new M before reactivation.
+  Claims retain per-slot predecessor/mapping CAS. Actual capability format 2,
+  complete owner coverage, snapshot rollback rejection and missing-stamp
+  failure remain required. Health and unrelated slot progress do not change
+  that semantic cut, and no new SEND retry or larger deadline is granted.
+- Rare Presence control reads use leader quorum ReadIndex plus successful durable
+  apply, without appending empty log entries. The 64-token bound includes issued
+  canceled requests until their Raft context retires; requests retain no parent
+  context values. Current-term commit is required before issue, and unsupported
+  peer-forwarded ReadIndex messages are rejected. Stop, known leadership loss and
+  apply failure end pending reads without waiting for unrelated configuration work.
+  An unchanged Ensure may return M from its fresh read cut without another write;
+  owner/roster changes and generation claims still require actual commit receipts.
+  This mechanism does not guarantee the same cold-control latency on every host.
+  Claim mutations instead use the last materialized FSM cut only as a proposal
+  basis. Their full roster/M/boot/mapping/predecessor CAS still runs at apply;
+  success requires that command's own majority-committed durable apply receipt.
+  They do not need a separate ReadIndex before the fenced write. Read-only Get
+  and potentially unchanged Ensure retain their fresh quorum-read proof.
+- Full Presence uses a committed per-Hash-Slot generation G and owner-set epoch
+  M; diagnostic revision/AuthorityEpoch and random boot identities cannot order
+  generations. Begin and receipt promotion share an owner Slot lock. Pending
+  CONNECTs never block scans. All required owners, including non-data nodes,
+  must end bounded pages before Complete can prove an absent UID offline.
+  Unknown/old peer capabilities, missing pages, cancellation and capacity failure
+  stay not-ready; node health does not prove owner fencing. Production activation
+  requires protocol support across Controller participants and ingress owners.
+  Self capability proof binds the configured Join advertisement or static voter
+  endpoint, falling back to the listener only without a configured self endpoint;
+  a relay/NAT membership address need not equal the socket listen address.
+  TTL-expired known identities enter a separate bounded suspect ledger rather
+  than becoming false negatives; only real owner activity refreshes LastSeen.
+  The 8,192-identity / 128 MiB suspect ledger and independent decoded-page credits
+  exclude live Directory/index storage, wire buffers, allocator overhead and RSS.
+  Suspect table structure retains its logical 256-byte-per-identity high-water
+  debit across partial deletion; only live payload/row debits return immediately.
+  Empty or retired generations drop both tables before returning structure credit.
+  This conservative ownership allowance is not an exact Go allocator measurement.
+  Full owner Begin/Page/End/ReadUIDs and Controller Get inherit the original
+  caller budget and cancellation; exact Abort cleanup and durable Ensure/Claim
+  retain independent execution. Forbidden page receipts fail at their flag before
+  identity strings can be decoded outside the result ledger.
+  Independent owner Begin checks overlap through at most four joined workers per
+  scan. Claim and Begin share sixteen node-wide actual-provider permits; waiting
+  workers start no owner timer. Admitted owner deadlines never refresh; valid
+  late cuts retain cleanup ownership until actual provider return and exact Abort.
+  Ordinary backup restore retains Controller G history; replacing every Controller
+  disk with an older image has no external anti-rollback proof in this protocol.
+- SEND permission RPCs compare semantic Slot authority and derived Hash Slot,
+  not another node's diagnostic Controller revision. Receivers retain their own
+  nonzero AuthorityEpoch across the fresh barrier/snapshot to reject observed
+  topology ABA. The epoch comes from the same immutable local publication, stays
+  stable for revision-only updates, never crosses the wire and does not replace G.
 - Every online route, including advisory EVENT hints, must preserve device ID,
   flag and level along with the exact owner/session identity. The final session
   fence rejects a route with missing or stale device fields.
+- Presence Directory snapshots count and fill one call-owned route backing per
+  single-target read (including recovery readback), or one per shard for grouped
+  reads. UID input order, duplicate UID entries and per-UID identity sorting are
+  preserved. Sorting must not allocate one temporary result per online UID;
+  returned snapshots must never alias mutable Directory state. This reduces
+  allocation work without changing proof residency, authority fences or recovery
+  admission limits.
 - Post-commit handoff reserves bounded capacity before append and may reject busy
   work before durability. Once committed, SENDACK completes independently of
   best-effort terminal delivery/plugin/webhook failures. Completion and capacity
@@ -1264,6 +2037,12 @@ specification, runbook, report, or module documentation; link to them when neede
 
 ## Operations and data safety
 
+- The Manager browser console verifies server authentication before mounting its
+  login form or any management page. When disabled, show setup instructions
+  even for direct backup links and browsers with a previously saved session.
+  Only `GET /manager/auth-status` remains registered on the Manager listener.
+  All management API operations, including the MCP transport, are denied.
+
 - Backup node RPC v2 carries explicit repository references, never credential
   ciphertext. Each target resolves the complete repository identity and exact
   credential revision from its local Controller mirror before any effect.
@@ -1274,6 +2053,10 @@ specification, runbook, report, or module documentation; link to them when neede
   identity and authorization. Manager, Debug, Bench, and MCP are separate privileged
   surfaces. Bench setup uses gated `/bench/v1/*` APIs and a bearer capability when
   remotely reachable. Operations MCP uses its own token and read-only tool boundary.
+- Documentation Debug and node-transport inventories follow complete Go registrations
+  and aliases; partial Go test maps do not define the complete catalog. The retained
+  SEND attempt query requires a non-empty `bench.api_token` even when compatibility
+  Debug routes permit an empty token.
 - Gateway token authentication compares the stored UID/device Token exactly;
   Product HTTP credential updates have no expiry field and JWT `exp` is not
   interpreted. Application backends own expiry, rotation, and revocation. Device
@@ -1320,6 +2103,66 @@ specification, runbook, report, or module documentation; link to them when neede
 
 ## Performance, release, and automation
 
+- Alibaba Cloud Lease reads availability, images, and host prices in batches
+  of at most two independent offers with separate ECS clients. The pinned SDK
+  clears RPC headers per request. Discovery joins evidence in catalog order
+  before choosing a price and retains the ten-minute quote lifetime.
+- Alibaba Cloud Lease quoting refuses expired EIP billing evidence before
+  contacting provider APIs. Refresh the evidence version and UTC expiration
+  after checking the official Hangzhou retention rate and direct-ECS waiver
+  conditions. Keep the full-Lease plus cleanup retention reserve even when a
+  waiver applies.
+
+- Foreground MQTT point reads may repeat once when the Slot proxy discards a
+  stale-route result. The retry uses the same caller context and fresh routing
+  and authority checks. Recovery scans and subscription writes are separate.
+
+- Unreleased Changelog entries use the same standard category headings as
+  versioned releases. OpenAPI descriptions stay concise and put detailed
+  operation behavior in the bilingual operation-semantics registry before
+  regenerating the reference pages.
+
+- MQTT Session transition observations retry only `proxy.ErrReadStaleRoute`
+  within their existing deadline. Other read errors or missing Sessions terminate
+  observation and fail; pending/inflight, offline and owner-drain proofs remain exact.
+
+- MQTT recovery fixtures must distinguish cluster/Slot readiness from the
+  Channel's bounded quorum recovery: repeat only `ErrNotReady` with the same
+  authority/request and a fixed deadline, then assert exact recovered content.
+  A learner-missing-content fixture must activate protection before appending
+  a real business message; an activation-only anchor can already be covered.
+  Foreground confirmation can repair replicas before yielding for another
+  replica's checkpoint; hold the intended learner's recovery port until its
+  real missing coverage has been observed, then resume normal composition.
+- Exact post-failover sequence fixtures wait for committed authority-promise
+  activation before expecting leader changes to consume no log positions.
+  Caller return or a fixed number of scheduler yields does not join background
+  completion: use the actual read-cycle or permit-retirement boundary.
+- Recovery HTTP tests keep a stable send body/idempotency key and retry only
+  `503 {"error":"retry required"}`. MCP initialization retries only bounded
+  `503` responses whose public code is `mcp_owner_unavailable` or
+  `mcp_state_changed` and whose `retryable` field is true; authentication,
+  disabled state, other responses and transport failures fail immediately.
+  The sequence-contiguity history proof uses its existing 15-second read bound
+  for the exact `503 unavailable` recovery response; successful pages must
+  immediately satisfy contiguous positions and every acknowledged identity.
+- Recovery FIFO coalescing and shared-batch cancellation fixtures use prepaid result providers: the legacy
+  sixteen-original-call result cap legitimately dispatches single queued calls
+  when each prior caller retires separately. RPC trace completion likewise
+  preserves an unfinished request-write span when the response beats the local
+  socket write return; a successful call does not invent that completion.
+- `wkcicheck integration` runs internal/pkg package processes serially so real
+  cluster fixtures and fixed latency gates do not compete with unrelated test
+  processes. Their workloads, latency thresholds and timeouts remain unchanged.
+- Authenticated Webhook E2E performs its first warm receive before injecting
+  callback failures. Its receive-failure diagnostics run afterward under a
+  separate five-second read bound; missing delivery must be attributed from
+  captured state, not from SEND acceptance or a later passing rerun alone.
+- Nightly E2E shards provision pinned Node.js. `cmd/wkcicheck` installs locked
+  MQTT.js quickstart dependencies only on its selected shard; installation
+  failure stops before product tests. Direct scenario runs retain the documented
+  `npm ci` prerequisite.
+
 - Verify build source identity separately for nested Git worktrees: Go 1.25.11
   VCS detection recognizes `.git` directories, so a worktree's `.git` file can
   produce the outer repository's revision stamp. For exact-source E2E evidence,
@@ -1364,6 +2207,11 @@ specification, runbook, report, or module documentation; link to them when neede
   60-second gate verdicts remain authoritative; profiler overhead is explicit.
   Go's 32 MiB/15-second retention settings are hints; exported trace bytes are
   independently capped at 64 MiB. See the workflow catalog for collection bounds.
+- Release scanner bootstrap uses the fixed official Trivy GitHub archive and
+  checksum assets with reviewed SHA-256 pins before candidate builds. Vendor
+  redirect availability is not a release dependency; both architecture scans
+  and the existing CRITICAL/HIGH rejection policy remain mandatory.
+
 - Release completion includes signed native package publication and exact-version
   public APT/RPM verification. Server and CLI artifacts share build identity;
   required same-tag acceptance gates precede publication. Follow
@@ -1372,6 +2220,14 @@ specification, runbook, report, or module documentation; link to them when neede
   Publish bilingual routes together and derive current versions from their canonical
   manifests/Changelog. Historical SDK or benchmark receipts do not certify newer
   artifacts. Keep public contracts separate from private interface inventories.
+- iOS EasySDK 1.2.0 provides typed stream options and `onCustomEvent` callbacks;
+  native SwiftUI examples retain listener tokens and use independent peers.
+  Public package consumers and native streaming have separate release receipts.
+- Android EasySDK 1.1.0 tutorials use the shared EasySDK manifest and expose
+  `createInstance()`, stream SEND options and custom EVENT callbacks. Each peer
+  initializes once; destroy does not reset its identity. Stream projections merge
+  UTF-8 byte offsets, while trusted backends append events and authorize history
+  recovery. New Maven/API 34 evidence does not replace historical four-platform runs.
 - Public onboarding follows Docker single-node cluster → Chat Demo exchange →
   platform SDK integration. Tutorial screenshots depict real versioned runs;
   keep original captures and bilingual numbered captions aligned through
@@ -1381,20 +2237,66 @@ specification, runbook, report, or module documentation; link to them when neede
   loss must not degrade into generic text and ordinary HTTP 400; unknown text,
   storage failures and caller cancellation do not acquire retryability.
 - Read [workflow contracts](../../.github/workflows/README.md) before invoking
-  Actions. Issue/Review Agent control files remain protected. Authorization, signed
-  generation identity, and exact source evidence cannot be replaced by event hints
-  or model output. Named checks and path selection are defined only by
-  [Review Agent policy](../../.github/review-agent/policy.json); focused Skill tests
-  are cataloged only in [.agents/skill-tests.json](../../.agents/skill-tests.json).
+  Actions. `ci.yml` is the only pull-request gate and `ci-ok` its only required
+  check; the Review Agent, Issue Agent and Cloud Simulation workflows were
+  retired in November 2026. Named checks are defined only by
+  [`cmd/wkcicheck`](../../cmd/wkcicheck/main.go); focused Skill tests are
+  cataloged only in [.agents/skill-tests.json](../../.agents/skill-tests.json).
+- GitHub-hosted runner allocations differ mainly in disk speed: AMD EPYC 9V74
+  runners showed ~3.5x slower writes and a 164 ms median channel-append p99
+  versus 7 ms on EPYC 7763 (388 runs, Oct-Nov 2026). Hosted-runner results
+  detect regressions (tmpfs data, allocations per operation, same-runner A/B);
+  they never certify absolute capacity, which needs fixed hardware.
 - Script integration `repoRoot(t)` also admits top-level tests to the bounded
   parallel scheduler. Resolve it before creating command contexts, starting
   processes, or allocating time-sensitive resources; queue time is not part of
   a process deadline. Output-retention fixtures must observe streamed evidence
   before injecting termination, independently of interpreter startup latency.
+- Direct-lab Start-order acceptance runs real Bash and SSH key generation, so
+  it belongs in the integration tier. Its controlled fixture injects all four
+  control-tool paths; unused gate/bundle tools fail if called and append to the
+  exact operation trace. This avoids unrelated helper builds without weakening
+  acquisition ordering or private artifact checks. Other legacy direct-lab
+  cases still need a separate process-boundary audit before reclassification.
+- Local threshold profiling defers HUP/INT/TERM between background request
+  launch and complete PID/file registration, then immediately joins its owned
+  requests and seals interrupted evidence. A successful helper exit alone does
+  not prove HTTP cancellation. Empty cleanup arrays must also work under Bash 3
+  nounset; signal regressions use real requests at fixed registration boundaries.
 - Local repair and the Deployment Action share `scripts/cloud-deployment/deploy.sh`
   for host activation, bounded readiness, and typed outcomes. Behavioral tests
   execute that entry with fake adapters; Go `clouddeploy` owns pure contracts
   and validation, not a parallel test-only execution model.
+  Slow runner links can use the existing Lease diagnostic identity to stage
+  only the public bundle. Activation checks the archive size and SHA-256
+  before reuse and relay. Runtime credentials stay on the ordinary upload path.
+- New immutable chat-lifecycle requests may lower `request_budget_limit_micros`
+  below the CNY 1,500 default while retaining the exact CNY 150 stop reserve.
+  Existing RunPlan/Lease fields carry the envelope; formal consumers authenticate
+  the original caps and remote `wkcli` enforces the admitted stop. Old released
+  continuation proofs remain default-only. The bundle builds `wkcli` from product
+  source, so changing control alone cannot make an older default-only product
+  accept a lower envelope. This is not a cross-request ledger or paid-start grant.
+- Paid chat-lifecycle orchestration needs one exact open, unlocked tracking Issue
+  before procurement. Read-only startup validation cannot promise future write
+  permission. A pre-clock failure label alone does not prove the deadline elapsed:
+  terminal unit state, SSH failure and deadline expiry must remain distinguishable,
+  with diagnostic evidence captured before terminating the unit. Missing evidence
+  leaves the original cause unknown.
+- `systemctl show --property=Job` can render the uint32 zero job ID as `Job=`.
+  Both pre-clock parsers treat that explicitly present empty value as zero while
+  preserving its raw digest; missing/duplicate fields remain invalid. Nonempty
+  IDs are bounded decimal uint32, including leading zeros. Shell rejection uses
+  explicit exits so Bash 3 and Bash 5 make the same decision.
+- Released pre-clock continuation is an explicit single new start, not a runtime
+  retry. Its original first rehearsal must be the immediately preceding run of
+  the same numeric protected Workflow, both attempt 1, with exact authenticated
+  Acquire/Release/zero evidence. Carry the full admitted Quote as a conservative
+  request reserve; it is not an actual bill. Missing historical authority blocks
+  new procurement/qualification, never cleanup of an already-owned Lease. A
+  retained same-request cleanup/complete producer cannot reset its budget to zero
+  by omitting the predecessor input. Retention-limited Artifact discovery is not
+  a permanent cross-request ledger.
 - Paid cloud creation requires exact start authorization and a bounded cost envelope.
   Deployment, diagnosis, status, or cleanup does not authorize buying resources.
   Preserve immutable Lease expiry and exact resource identity. A run is released
@@ -1911,8 +2813,33 @@ specification, runbook, report, or module documentation; link to them when neede
 - Send-permission admission assigns execution capacity and removes the waiting
   position under one mutex before waking the caller. A runnable assigned caller
   already owns an execution position; cancellation/timeout must return it even
-  when the caller never enters decoding. Keep sixty-four executing envelopes (at most 256 Slot workers), the
+  when the caller never enters decoding. Keep 128 executing envelopes (at most 512 Slot workers), the
   waiting count/byte/time bounds, and fresh barriers unchanged together.
+
+- Ingress SEND facts collect concurrent callers for at most 5 ms, then seal
+  membership before routing and fresh quorum/snapshot reads. Idle one/two-fact
+  calls execute immediately. Late arrivals require a new sealed batch; completed
+  facts never cache. Limits are 64 calls / 4096 inputs per batch, 64 active batches,
+  1024 owned calls and 16 MiB conservative memory credits per Store. Cancellation
+  is independent; the final cancellation joins started work, and Stop/rollback
+  closes admission and joins batches before transport/storage close. Fixed metrics
+  expose owned calls, batches and credits, including zero after drain.
+
+- Slot ReadIndex coalescing covers only contiguous read controls already taken
+  by one Raft worker. One newly issued quorum proof confirms those callers;
+  later arrivals or an intervening control require another proof. Each caller
+  retains its own cancellation, 256-per-Slot pending position, term fence and
+  durable-apply wait, including canceled requests not yet quorum-confirmed.
+  Admission proves a durable committed current-term prefix at the lesser of
+  RawNode commit and the local durable last index. A remote majority may commit
+  newer entries before local Save completes; that gap does not invalidate the
+  prefix or permit returning before the fresh read index is durable-applied.
+
+- Runtime Channel metadata creation collects for at most 20 ms, with the same
+  32-item early dispatch, 64-item batch, 256-identity per-Slot queue and two
+  in-flight batches. First group SENDs and their followers count as hot in the
+  lifecycle workload; a 500 ms collection window alone exceeds its 400 ms P99
+  budget. Group setup commits business metadata without warming append runtime.
 
 - Optional message `SubmitBatchEach` joins permission/directory/hook preparation
   before returning and transfers only append completion. Its injected admission
@@ -1922,17 +2849,27 @@ specification, runbook, report, or module documentation; link to them when neede
   Default Gateway composition now wires this port through the bounded submitter.
 
 - Optional Gateway deferred handlers retain configured global/shard reservations
-  through preparation return, completion/error handling and actual session-ordered
-  publication across batches. Results waiting for an earlier ACK remain counted.
-  Per-session chains never hold the shard mutex while writing, clear completed
+  through preparation return, completion/error handling and ordered publication
+  across batches. Results waiting for an earlier ACK in their group remain counted.
+  Publication chains never hold the shard mutex while writing, clear completed
   links and retire empty lanes. Default product composition activates this port.
 
-- Default Gateway SEND composition separates ordered permission preparation from
-  durable completion. The node-owned Channel submitter serializes overlapping
-  canonical Channels; Gateway retains its original record/byte reservations
-  until ordered physical-session ACK publication. Stop/restore must join both
+- Default WKProto SEND composition orders admitted preparation and ACKs by
+  connection and canonical Channel. Person aliases use the same peer UID within
+  the authenticated connection, without allocating before shard admission.
+  With a single-record SEND batch, a hash shard owns admission credits and
+  a fixed worker group runs independent Channel keys concurrently. Keyless
+  records and independent packets keep their per-shard FIFO.
+  Clients match SENDACK by client sequence, including immediate overload rejections.
+  The node-owned Channel submitter preserves overlapping Channel order.
+  Stop/restore must join both
   owners before closing or restarting append dependencies. This mechanism alone
   is not evidence that the 5,000-channel/4,500-SEND/s qualification passes.
+
+- The send-ban E2E burst across many users and Channels sends adjacent pairs
+  per session and Channel to exercise multi-record Gateway batches under
+  Channel-keyed sharding. The batch counter, per-request ACK and exact history
+  checks remain required.
 
 - Ordered submission can coalesce already-ready independent jobs within existing
   micro-batch targets. One execution counts as one busy worker; original callbacks
@@ -1972,12 +2909,82 @@ specification, runbook, report, or module documentation; link to them when neede
 
 - Permission execution capacity must cover quorum-read RTT as well as request
   rate. The 500 SEND/s CI exposed deadline exhaustion with sixteen envelopes
-  when barriers slowed; sixty-four remain bounded, with 1 MiB per wire request
+  when barriers slowed. Sixty-four also add serial waves to clustered arrivals;
+  128 remain bounded, with 1 MiB per wire request
   and reply. Independent slow-barrier local/remote burst regressions preserve
   each caller's fresh barrier and cancellation. Queue count/bytes and the two-second
   wait bound remain unchanged; cross-caller aggregation is tracked by #977.
 
-- Native package lifecycle bootstrap includes package installation before systemd PID 1. A bootstrap timeout does not prove a service start or installed package. Failure probes retain stage, PID 1, jobs and journals with five-second command bounds and 64 KiB output caps; unchanged 300-second bootstrap/900-second main validation deadlines remain separate from failure cleanup.
+- Script integration smoke cases may share a lazy, process-owned read-only CLI
+  build only for a fixed target, flags and source checkout. Runtime data stays
+  case-local; TestMain joins consumers before deleting the temporary executable.
+  Source-rebuild/worktree probes must continue making their own fresh binaries.
+  This reduces duplicate linking inside the unchanged nine-minute, parallel-two
+  scripts gate; it is not prewarming, skipped coverage or a deadline exception.
+
+- Manual worker ticker readiness joins scheduler advancement, not asynchronous
+  SDK admission. Fake-clock tests must settle public AdmissionPending before
+  reading completed SEND counters or moving to the next tick; otherwise host
+  scheduling can manufacture subsecond underdelivery or dispatch expiry.
+
+- First-grant sender deduplication must account for person/group competition.
+  A sparse active-person endpoint pool can be exhausted by earlier group sends
+  even while other eligible group members remain. When that pool is smaller
+  than the first grant, prefer group members outside it before the original
+  bounded fallbacks. Discard the temporary set at grant end; never advance
+  future activity or reduce the admitted rate to satisfy a distinct-sender check.
+
+- Chat-lifecycle grant cadence is an allocation boundary, not a SEND arrival
+  timestamp. The bootstrap grant remains immediate; later external grants use
+  deterministic subsecond arrivals and independent due-work advancement while
+  login/rate allocation retain their one-second cadence. Delayed planned sends
+  report underdelivery instead of catching up. Qualification after this harness
+  repair does not establish performance under the former synchronized bursts.
+  See [nightly diagnosis](../reports/2026-10-15-nightly-chat-arrivals.md).
+- Worker snapshot capture owns a coherent Engine/Generator/pool tuple, while
+  required live client queue getters run synchronously outside the Engine owner.
+  A cancelable single-capture gate bounds copied client sets; Stop fences and
+  joins the actual getter return before client close. Errors remain errors, not
+  zero gauges. Snapshot itself does not hold worker advanceMu; blocking the
+  Engine can indirectly stall ticks and later grants that do hold it.
+- Peer exchange and callback delivery use independent bounded pools. Callback
+  workers derive from the existing PeerWorkers count; no per-Channel goroutine
+  is created. The complete admitted envelope remains charged through callback
+  return, including Fetch's declared reply budget. Publishing returned results
+  precedes release of the network key fence; callbacks retain target+Channel
+  order while one-envelope turns yield through a global ready FIFO. Clear moved
+  batch references so one held callback cannot retain siblings after their
+  credit is released. A caller's Close deadline ends only its wait: the same
+  supervised cleanup owner retains results, retry responsibility and dependencies.
+  Node preserves that Runtime and its store on an unfinished join, reports the
+  existing StopIncomplete contract and joins the same owner on a later Stop.
+- A reduced chat-lifecycle SEND rate must still cover the online population's
+  mandatory bootstrap relationship activity inside its eligibility window.
+  Reducing only the rate can make a local profile intrinsically undeliverable,
+  even with immediate ACKs and no host contention. Keep obligations and expiry
+  rules intact; verify the configured worker shares across the deadline boundary.
+  A maximum-work estimate is a conservative support envelope, not proof that
+  every configuration outside it is impossible.
+- A physical commit collection timeout ends waiting for new arrivals. After an
+  owner scheduling pause, one captured bounded set of queued requests may still
+  join the cohort under the existing request/record/byte and lane-fairness limits;
+  later intake cannot extend it. Shared-host fsync tails remain visible product
+  latency evidence and must not be erased by retries or relaxed thresholds.
+- Commit-batch histogram families must share one immutable scrape snapshot.
+  Independently sampling each family can reject valid active-write baselines;
+  serializing only the observation calls does not make Prometheus export atomic.
+  Preserve strict cut validation and explicit missing-evidence failures.
+- Script readiness is an observation, not a permanent startup guarantee.
+  Initial chat-lifecycle Soak preflight retries service health/readiness within one
+  shared 30-second deadline before strict checks and traffic. Authentication,
+  cancellation and exhausted deadlines still deny admission; capacity continuation
+  remains single-pass. Run 38786101491
+  failed preflight while a planned Slot 9 leader transfer occurred; absent HTTP
+  status evidence prevents attributing that exact request to the transfer.
+  A missing qualification/final report is insufficient evidence, never measured
+  zero traffic or proof of a latency regression.
+
+- Native package lifecycle bootstrap includes package installation before systemd PID 1. A bootstrap timeout does not prove a service start or installed package. Failure probes retain stage, PID 1, jobs and journals with five-second command bounds and 64 KiB output caps; unchanged 300-second bootstrap/900-second main validation deadlines remain separate from failure cleanup. Watchdogs latch cancellation before publishing timer ownership and join their owned timers before returning; command-output caps must not control termination or leave timeout markers behind.
 
 - PR #998 main integration preserves existing main RPC 91/92 and Slot commands
   67/68/69. Only unpublished MQTT metadata/owner RPCs move to 106/107 and
@@ -1993,9 +3000,584 @@ specification, runbook, report, or module documentation; link to them when neede
   canonical unpadded base64url; HTTP payloads use ordinary Base64 of the same
   raw IM bytes. Pages retain default-off development-preview and incomplete
   Linux/fault/load qualification boundaries; configuration stays in one reference.
+- V3 candidate integration keeps the migration recovery repair separate from its
+  archived performance diagnostics. Existing candidate Linux floor evidence does
+  not certify final-tag publication, the agreed long-run plan, or the disabled
+  stable native-package channel; unresolved historical CPU attribution is not an
+  additional gate. See [candidate integration](../reports/2026-10-21-v3-release-recovery.md).
+
+- Cloud chat-lifecycle terminal collection retains the existing worker-evidence
+  and diagnostic-status documents only after binding their run, worker generations,
+  snapshot sequences and cut time to the final report. Aggregate loss counts alone
+  cannot reconstruct an expired sample after Lease release. Metric collection uses
+  a 15-minute window ending at the terminal report cut, with 15-second steps
+  rather than finalizer wall time: eight fixed queries
+  cover runtime pools, channel workers, exact presence-endpoint and delivery-worker,
+  authority-resolution and push-RPC families under one 60-second deadline.
+  Observed response payloads (including failed reads and sentinel bytes) and
+  retained metric files each have a shared 24 MiB limit. `observed_bytes` does
+  not measure HTTP/TLS/SSH wire bytes or bound process RSS. Resource queries use
+  registered standard `go_*` and
+  `process_*` names alongside the independent `wukongim_process_*` collector;
+  on uncertain systemd or procfs reads the collector keeps the prior complete
+  cut without refreshing it. The host endpoint still rejects evidence older
+  than 45 seconds, and a confirmed exit in a complete cut still stops the run.
+  Channel counters use `wukongim_channel(v2)?_meta_created_total` and
+  `wukongim_channel(v2)?_activation_rejected_total`. Legacy/promoted counter
+  families remain separate raw series and must not be summed as distinct events.
+  At soak cutoff the coordinator joins the existing in-flight
+  checkpoint before canceling its shared observer context. Its original round
+  budget and terminal evidence requirements still apply. A concurrent observer
+  failure keeps its original priority. At natural rehearsal cutoff, the Coordinator
+  and Workers use the same immutable bundle. The fenced checkpoint pauses new planned
+  session expiry while existing cleanup, replacements and transport checks
+  continue. All readiness polls share the original five-second round budget
+  and require the exact online and synchronized target. Failed readiness stays
+  invalid and uses the stopped workers to write both final report formats when
+  complete evidence is available. Confirmed correctness failures in that
+  evidence retain their original priority.
+  An early terminal formal Soak also writes both final reports from stopped
+  Workers and preserves the frozen cause. A failed formal report cannot enter
+  capacity; the passing boundary still uses the running fence.
+  In the worker, a pending person Channel can receive its initial SENDACK before
+  it enters the active set. The bounded Channel entry carries this acknowledged
+  state into promotion when that SEND was counted as the first create for the row.
+  The 4 MiB cap applies to each physical file. Responses up to that size retain
+  their original `metrics/range-X.json` bytes. A larger complete, validated
+  response retains ordered raw byte parts of at most 4 MiB and an index at
+  `metrics/range-X.index.json`, with schema
+  `wukongim.chat_lifecycle.metric_parts/v1`. Its capture row declares
+  `storage="parts"` and that `format`; row `bytes`/`sha256` describe the index,
+  while `response_bytes`/`response_sha256` describe the full original response.
+  The index repeats the response identity and lists each part's path, bytes and
+  hash. Reassembly preserves all labels, series, samples and original byte
+  spellings, including UTF-8 cut across parts; parts are not individual JSON
+  documents. `retained_bytes` counts the index and every part within the same
+  24 MiB limit. The index publishes only after all parts succeed. Recapture
+  removes that partition's old response/index/parts; failed validation, retention
+  or total-budget admission cannot leave a partial capture marked collected.
+  Valid partitions survive sibling failures; empty families have explicit zero
+  coverage and unknown values, never measured zero. Missing, malformed or oversized
+  required evidence stays incomplete and never replaces an earlier product failure. Query boundaries
+  use Prometheus millisecond precision while retaining the report's nanosecond cut;
+  only a legal terminal failure in formal soak with canonical not-attempted capacity
+  evidence can exempt absent capacity documents. Passing outcomes still require
+  capacity evidence. Fixture artifact paths use a non-`WK_` environment variable
+  so product child processes do not treat test metadata as runtime configuration.
+
+- Chat-lifecycle grant failure diagnostics retain the terminal attempt at three
+  fixed worker positions. The real HTTP adapter closes request, body and typed
+  response failures before aggregation; coordinator exact-match failures retain
+  no invented HTTP status. Context ownership is causal, opaque ports stay
+  unknown, and late status recovery or cleanup cannot erase the earlier delivery
+  evidence. One bounded CLI JSON line supplements the unchanged compatibility
+  summary without changing control budgets, retries, native reports or verdicts.
+  Failure cleanup still discards Stop results and may return before finalization;
+  this diagnostic line is not proof of a completed native report or successful Stop.
+
+- Chat-lifecycle finalization diagnostics retain a closed rejecting stage/reason
+  and the previously frozen outcome/cause as observations, never a substitute
+  report. Private error chains remain available to `errors.Is/As` but are not
+  formatted into retained diagnostics. Missing final output still fails closed;
+  the CLI's existing valid-JSON report preference and JSON-before-Markdown write
+  order remain unchanged. A failed Markdown output can leave readable JSON while
+  the recorder's sequence remains uncommitted. A generic `invalid_observation`
+  fallback alone does not identify the rejecting finalization branch.
+  Metadata-checkpoint leaves distinguish worker shape/fence/vector bounds,
+  baseline continuity, metrics fetch/preview and final accounting through the
+  same closed diagnostic envelope. They retain private cause chains, the
+  three-source join and existing bounded settle attempts. These diagnostics
+  cannot reconstruct missing worker vectors or certify a complete report.
+  A failed metrics round additionally projects a three-position source mask and
+  closed kinds in `observation.service_nodes` order, never physical node IDs or
+  raw endpoint errors. The target client retains its original causal chain;
+  the three-source aggregate deliberately unwraps only harness-invalid while
+  retaining the three source causes privately, so child context/product errors
+  cannot change the existing classification. Address fallback success clears
+  prior failure kinds; HTTP/parser limits, joining and settle policy are unchanged.
+  Parser guards retain their original fixed error text in private typed causes;
+  diagnostics use `errors.As` to project only one of 20 fixed parser reasons.
+  Optional `parse_reasons` contains exactly three positions, only at parse kinds;
+  older reports keep it absent. Wrong-type, oversized or malformed optional
+  vectors are dropped without changing mask/kinds, while invalid JSON and old
+  field errors remain rejected. No metric lines, labels or arbitrary errors are
+  retained, and parser guards and report validity remain unchanged.
+  RuntimePressure queue gauges share one collector: it copies fully bound series
+  before taking each publication lock, then freezes all four gauge values as
+  ConstMetrics under that lock. GaugeVec collection alone is insufficient:
+  Prometheus reads live Gauge values later during Metric.Write. Unversioned,
+  revisioned and individual setters use the same publication lock; metric names,
+  labels, parser bounds and release gates stay unchanged. This coherence repair
+  does not establish the cause of an unretained scrape or a presence timeout.
+
+- RPC phase diagnostics are opt-in through `diagnostics.rpc_sample_every` and
+  require the existing diagnostics store to be enabled. A negotiated connection
+  generation token and full RequestID join caller/receiver samples; ordinary
+  per-connection RequestIDs alone cannot. Samples use the existing bounded
+  observer drain and store, with at most 128 active observations per endpoint and
+  32 intervals per RPC. Local durations may overlap; independent endpoint clocks
+  cannot establish one-way network delay. Missing/unfinished intervals, bounded
+  query retention and observer drops remain incomplete evidence. Shared permission
+  and presence cohorts do not claim one caller as their parent, and tracing does not grant
+  cancellation authority over started mutations.
+  Negotiated sampled frames retain a fixed optional server receive prefix before
+  the original server Trace.At and three client response receive intervals inside
+  the existing 32-span budget. The initial receive identity validation precedes
+  their first clock and remains unknown; the server's existing dispatch-time
+  revalidation is inside the total prefix. The observer interval includes synchronous observation and
+  scheduling; dispatch ends immediately before the buffered response send, and
+  resume includes that send and caller scheduling. These intervals overlap
+  response_wait and cannot be added to it or interpreted as network latency.
+  Omitted, late, unbound, mismatched-service or recorder-dropped evidence remains
+  unknown. Disabled capture adds no receive clocks, identity locks or dynamic
+  timing object, but its optional carrier still enlarges the response element.
+  Trace capability failures fail the current call without replay; a later caller
+  may retry negotiation with the same connection token, including when an earlier
+  reply arrived too late. Only success or explicit unsupported is cached.
+  A sampled Slot read retains only its longest caller-visible barrier group,
+  separating control wait, ReadIndex eligibility, raw quorum confirmation,
+  Ready-to-accept processing, and durable-apply wait. Bounded Save/Send
+  overlays overlap these phases and must not be added to them. Raw ReadStates
+  observation records proof production, not read completion. Fresh proof for
+  an already durable-applied index may pass an unrelated newer append only
+  after the owner validates its actual current leader and term.
+  Fixed per-phase Save/Send coverage accumulates all observed intersections
+  independently of the two-per-kind detailed-overlay cap. Coverage belongs to
+  the same retained longest group, includes only the caller's observed window,
+  and distinguishes unreached phases from measured zero. Save includes backend
+  writer admission and persistence preparation, not only fsync; neither coverage nor
+  raw-quorum duration alone identifies network or disk latency. Asynchronous
+  Save overlap can represent concurrent progress rather than owner blocking.
+  Commit observations follow each logical request from queue-credit admission
+  through physical-batch entry, collection, build, durable commit and publication;
+  shared physical phases overlap across requests and publication excludes Finalize.
+  The Channel leader carries its shared append observer into independently owned
+  quorum work without propagating caller cancellation. Per-owner local queue,
+  local Sync and peer waits, quorum resolution and reactor completion may overlap;
+  local Sync includes storage-adapter/coordinator waiting, not pure fsync.
+  Storage regrouping projects typed observations only onto prepared writers and
+  staged replays that depend on their physical commit. Independent already-durable
+  rows and filtered failures cannot inherit a sibling's commit. Initial work
+  outside the selected append owners remains unobserved.
+  Follower exchange RPC commit samples describe that exchange, not the
+  original SEND's full storage path.
+  Absent commit intervals cannot establish absent storage waiting.
+  Each selected Trace retains at most two whole physical-build links, using one
+  centrally assigned recorder namespace/attempt identity shared by actual group
+  members. The fixed 64-owner observation cap has separate saturating admission
+  drops; it is neither the 128-active-recorder limit nor a business batch limit.
+  Links copy the same physical batch's seven native facts and keep continuous
+  physical/outer-Submit windows separate from callback sums, observer/earlier
+  finalizer wait and this request's Finalize boundary. The legacy coordinator
+  TotalDuration is a sum of phases, not continuous wall time. These measurements
+  include selected instrumentation/lock/scheduling overhead; Finalize is not pure
+  resource-release time and native CommitWait is not pure fsync. Early Trace
+  completion freezes a detached snapshot; later admitted work cannot reopen it.
+  SEND result-publication and physical-session publication waits retain the
+  original ready boundary through the existing admitted ownership. They include
+  mutex/scheduling waits before the emit/write attempt, exclude its callback,
+  and do not identify a blocking predecessor or prove socket/client receipt.
+  Their successful observation result is not a successful business SEND verdict.
+  Missing, sampled-out or omitted-zero timings remain unknown; logical message
+  identity alone does not identify an exact retry attempt.
+  Presence census distinguishes actual execution batches and original-call
+  result responsibility. Decoded result/page bytes are diagnostic structural
+  estimates (visible slice capacity plus live strings), not heap or RSS bounds;
+  their enabled signal distinguishes unmeasured values from measured zero.
+
+  Optional owner-storage coverage uses the same five phase boundaries: budget
+  fallback scope with disjoint drain, Save-admission and synchronous-work subsets,
+  plus a separate non-budget fence scope. Explicit owner tokens exclude ordinary
+  async Save. Admission masks are captured under the original budget lock; disabled
+  tracing adds no timing locks/clocks/scans. Scope/subset totals are not additive,
+  waits measure the original synchronization/select interval rather than kernel
+  parking, and absent fields/unreached phases remain unknown. Caller termination
+  clips all open scope/subset intervals together; late work cannot mutate samples.
+  A separate optional storage-count pause record follows those same five phases
+  and longest-group ownership. It measures the interval from owner pause before
+  Ready until a later owner pass consumes sufficient completions to resume;
+  newly registered reads inherit an already open pause. Cancellation clips it
+  without changing scheduling. It is neither occupied-worker time nor a split
+  of append/apply/completion causes; overlapping Save and owner records must not
+  be added. Missing fields are unknown, while present zero is measured zero.
+- Slot Raft uses upstream asynchronous storage messages with one RawNode owner.
+  Append completion publishes durable memory and dependent replies through a
+  private completion path; external Step cannot inject storage messages or
+  address reserved storage threads. Apply remains behind its append prefix,
+  including HardState.Commit. Futures bind at Ready acceptance, so a delayed
+  older-term Save cannot consume a new term's submitted FIFO.
+  An append turn freezes at most four already queued records and merges only
+  a compatible same-generation/actual-term prefix. Ordinary entries stay
+  contiguous without replacement across members; whole HardState values retain
+  the last compatible Term/Vote and monotonic Commit. Configuration, snapshots,
+  apply-only and response-only work remain boundaries. One physical Save keeps
+  every original response, apply fence and lease; later arrivals wait for another
+  turn, and a failed group seals the generation before any successor Save.
+  A Ready owns at most two completion records, charged until consumed or joined
+  and retired. Limits are `min(4, normalized MaxApplyingTasks)` Ready owners / 8 MiB
+  per Slot and `4 * Workers` Ready owners / `8 MiB * Workers` per Runtime. They bound
+  new queue ownership, not upstream inputs, allocator overhead or total RSS.
+  A full per-Slot owner count pauses before accepting another Ready and returns
+  the shared worker. A paused pass drains private completions before new inputs;
+  the first fully retired lease resumes the existing FIFO. No accepted Ready,
+  extra payload queue or waiting goroutine is parked. Same-Slot message-only
+  work may wait, while other Slots retain worker turns. Node/byte saturation
+  and oversized legal entries still use one borrowed synchronous Ready;
+  snapshots, configuration and compaction also join both lanes. Async and
+  synchronous Save share `Workers` physical I/O permits. Close/reload join the
+  retiring generation before its identity or storage can be reused. Close skips
+  queued append work that has not entered Save; entered calls must return before
+  reuse, while already accepted apply work drains. A Save failure seals its
+  generation before any successor Save starts,
+  even when the Raft owner has not yet consumed the failure completion. Fatal
+  retirement clears completed mailbox records; unfinished Save/apply work stays
+  charged until its physical completion.
+  Terminal shutdown/failure resolves proposals still queued or borrowed by the
+  current control batch before their submitted-Future handoff. The borrowed
+  batch remains visible under the Slot lock without copying its payload;
+  callbacks dispatch outside that lock and retain the exact terminal cause.
+  Ordinary leadership loss keeps its separate submitted/pending semantics.
+  Same-Slot scheduling pause can include append, apply and completion
+  consumption; it is not owner occupancy and cannot be added to overlapping
+  Save time. Successful sampled reads do not identify every failed SEND.
+  Controlled single-worker progress and a many-worker workload cover different
+  scheduling populations. The
+  [same-request diagnosis](../reports/2026-10-24-sampled-raft-read-blocking.md)
+  retains the original workload results and public held-Save regressions.
+
+- Go 1.25.11 Git-root discovery recognizes a `.git` directory; a nested worktree
+  `.git` file can therefore pick up an outer checkout's VCS stamp. The stamp alone
+  does not establish compiled-source provenance. Exact reproduction uses a clean
+  independent clone with a real `.git` directory and binds compiler, flags,
+  embedded assets and binary hashes. Native Mac measurements do not constitute
+  Linux performance acceptance; the linked assessment retains the reproduction
+  result separately.
+
+- Mixed presence RPC services retain their original service/executor budgets.
+  Trusted entry opcode classifiers choose request cancellation only for reads;
+  started mutations retain independent execution and unknown caller outcomes.
+  Recovery batches preserve original call boundaries: each call may return up
+  to 4096 routes, while each versioned response page also caps total routes at
+  4096. A continuation shares one original owner deadline, validates membership
+  and owner boot across pages, and never converts incomplete proof into offline.
+
+- Transport `StopContext` fences new admission and joins actual request, late
+  dial, connection reader/writer and observer completion. `ErrStopIncomplete`
+  retains that generation for a later join; compatibility `Stop()` has only a
+  bounded grace. A connection's `Done` means shutdown began, not that transferred
+  payloads were released; reconnect cannot forget a retiring writer. Cluster
+  lifecycle joins inbound handlers before outbound calls and their dependencies.
+  Startup rollback retains unfinished owners, while ordinary cleanup errors
+  still allow unrelated cleanup. This does not promise bounded termination of
+  arbitrary noncooperative background adapters or certify throughput.
+
+- Flutter EasySDK versions are selected in `docs-site/lib/easy-sdk-releases.json`;
+  `/sdk/easy/flutter/streaming` documents independent peers and backend recovery.
+  Preserve independent acceptance evidence for each pinned release.
+
+### Recovery result ownership
+
+Fully bounded recovery providers may fill up to 16 physical batches without
+sharing the legacy 16-original-call guard. A separate per-generation 128 MiB /
+196,608 row-capacity ledger prepays decoded backing, exact string clones and
+lease metadata, including transient pages, scratch and overlapping old/new
+accumulators. This resource allocation is 1/64 of the 8 GiB target node, not
+inferred from sparse observed rows. It does not bound raw transport buffers,
+input selector maps, Directory state, allocator overhead or RSS. Reservation
+never waits while holding partial resources; denial fails the complete physical
+round. Local, remote and old-protocol paths must all advertise and enforce the
+same ownership capability; embedding legacy providers retain the old guard.
+Per-call 4,096-row, per-owner 250 ms, FIFO/input/execution limits and exact fences
+remain unchanged. Cancellation cannot return credits before actual provider
+completion, installation and provider-reference release.
+
+- No occupancy snapshot means unknown occupancy. Submitter warnings and worker
+  first-attempt errors are different populations; neither alone attributes the
+  remaining wait to RPC, disk or CPU. Historical recovery and submission results
+  remain in the [assessment](../reports/2026-10-25-v3-gate-v2-readiness.md).
+- Original-job submission queue timing separates the last canonical-Channel
+  predecessor's callback release from waiting ready for a worker. Their sum is
+  the existing queue interval; copied immutable failure diagnostics preserve
+  missing versus zero. Router single-item timeout observations accumulate actual
+  attempts across retries. Forwarding includes its downstream call and local
+  completion includes the future wait, so neither is a pure socket or fsync
+  measurement. Multi-item Router calls remain unobserved rather than reporting
+  invented per-item intervals. These phases do not partition total SEND time.
+
+- Ordered Channel submissions may seal an already-admitted single-key durable
+  FIFO prefix into one routing call. Product composition targets 32 records
+  (clamped by existing queue capacity) and the existing session batch byte target;
+  larger original jobs stay intact without merging successors. This does not
+  change Gateway ingress batching or admission credits.
+  Multi-key jobs, trusted append-admission callbacks and transient sends are
+  boundaries. Each original callback retains and releases its own record/payload
+  ownership in order; no selected successor re-enters the ready queue. Queue
+  dependency ends at predecessor release or cohort takeover, with zero ready
+  wait for a sealed successor. Shared authority resolution joins until all
+  participating callers end, without allowing the first caller's cancellation
+  to poison live siblings or erasing an existing non-submission proof.
+- Same-Channel idempotency recovery must not replay a later missing item past
+  an earlier live retryable committed-proof lookup failure. Keep positive
+  committed results, replay only an earlier safe prefix, and retain the typed
+  retry reason for unresolved later misses. An unknown prior proposal never
+  acquires non-submission proof merely because a later lookup or retry failed.
+
+- Acceptance snapshot inventories race with normal external Raft snapshot
+  publication and GC. A successful file enumeration followed by native stat's
+  confirmed ENOENT may restart the entire inventory under the original absolute
+  scan deadline and observed-at cut. Discard partial inventories; never skip
+  vanished paths, reset the budget, or promote incomplete evidence. Find errors,
+  other stat failures, invalid types/sizes and sustained churn still fail closed.
+
+- Presence recovery's bounded FIFO can evict an initially known UID while
+  installing another UID's complete proof. Built-in Directory readback captures
+  the known/missing partition under one lock and reads current routes under the
+  same distributed fence and separate local generation marker. Only initially
+  known proofs ignore residency loss; original misses still require current
+  proof, so a new instance joining an old flight cannot invent offline state.
+  Scopes remain caller-local and charged; wrappers retain the original port.
+  This fixes a deterministic 1,025-UID readback failure, not the unjoined R13
+  online-delivery deadline or full 2,000 SEND/s qualification.
+
+- Metadata ordinary/backup and both message backup streams own their pinned
+  engine view until producer completion. EOF/error follows view release; Close
+  cancels and closes the reader before joining the owner. All closers join the
+  same completion signal, including recovered producer panics. Callers must
+  finish streams before closing their database. Real Linux public-API tests
+  reproduce the old early-Close leak; the original migration CI full-EOF
+  interleaving remains source-supported rather than uniquely reproduced.
+
+- A SEND diagnostic reference binds one original upper invocation to an assigned
+  physical ChannelAppend RPC identity, not to server receipt or business success.
+  Multiple batch members may share that request; routing and client retries may
+  produce several distinct requests. Never choose one member as a shared parent.
+  Missing, disabled, exhausted and local-only observations remain explicit;
+  a nil RPC trace alone does not prove a local path or a disabled recorder.
+- Diagnostics retain one global event ring and separate bounded stage indexes.
+  RPC and forwarded-append stage indexes recall recent, longest positive-duration
+  and non-OK candidates within their existing ID budgets. They cannot pin an event
+  after global-ring overwrite or reconstruct phases not selected before execution.
+  Query limits do not increase index capacity, and retained sample percentiles
+  are not population SLOs.
+- SEND attempt linkage requires the independent default-off
+  `diagnostics.attempt_link_enable` capability. Its 65,536 fixed compact rows and
+  two fixed 131,072-slot indexes are separate from the existing event ring; they
+  retain anonymous message/actual-CONNECT fingerprints, ClientSeq and a fenced
+  per-frame admission token, not payloads, sessions or caller contexts. At most
+  two opaque forward-RPC references belong to each original. Reused tuples,
+  upper trace identities, reconnect scopes, overwritten or unfinished evidence
+  stay ambiguous/unknown; no generic global uniqueness is claimed.
+  The authenticated node-local POST `/debug/diagnostics/send-attempts/query`
+  accepts at most 16 combined attempt/RPC selectors in 8 KiB. Summary and typed RPC
+  responses cap at 64 KiB and 256 KiB; exact RPC lookup checks both event/sample
+  identity, side and service, never falling back to latest or querying peers.
+  Product summaries do not pin lower RPC samples past the old ring's retention.
+  Benchmark opt-in is independent, retains the first 16 confirmed-late originals per
+  worker generation and publishes detached live/final optional protocol-v15
+  diagnostics. Optional malformed evidence cannot alter native counters,
+  Evidence v3, native report counters, deadlines or gates. A successful write callback is not
+  socket flush/client receipt; missing clocks and identity bridges remain unknown.
+  Summary stage timestamps project existing monotonic offsets onto ingress wall
+  time; they are not independent post-clock-adjustment wall observations.
+  The fifth `message.send_durable` fact retains only duration/result; retries
+  may contribute a segment sum. Its zero StartedAt and false EndDerived never
+  establish a continuous interval or retain the event publication timestamp.
+
+- Batch storage lock admission must not retain earlier Channel locks while
+  waiting for a busy later append/checkpoint lock. Leader append, follower apply
+  and checkpoint batches share the same all-or-release acquisition helper.
+  Cancellation before commit ownership is definitely-not-written; admitted
+  mutation locks and pins remain owned until terminal finalization.
+- Background storage workers use an owner context, not the caller context.
+  Their optional CommitObservation must transport admission, queue and collect
+  timings to sampled request owners even when context tracing is absent. Direct
+  context traces keep their original physical spans; typed owners use the
+  existing cohort for physical work to preserve the 32-span bound. Message
+  append lock/preparation spans cover an engine/class group and may include
+  later-rejected items, while actual cohort membership remains prepared-only.
+  Preparation ends before ownership/pin/MQTT preparation and Submit; remaining
+  gaps are unknown, never automatically RPC queueing, CPU time or fsync.
+  Its optional fixed numeric child totals outer frontier and item-preparation
+  calls on the admitted parent span. Invalid or unfinished categories stay
+  unknown; finished samples and clones are detached. These are shared group
+  wall intervals, not individual request CPU or physical commit durations.
+- Lifecycle report v8 retains the exact native five-minute latency sums,
+  threshold fractions and continuous-breach state for three fixed operations.
+  The first terminal cut freezes this child; later cleanup cannot refresh it.
+  Positive ten-minute qualification remains separate, and no numerical gate
+  changes. Legacy v7 without this child is readable as unknown diagnostic proof;
+  current terminal handoff requires v8/v2 or v12/v6. Missing evidence never becomes pass.
+- Chat-lifecycle code38 is a fresh-clock dispatch miss before SDK admission,
+  not an accepted product SEND or a delivery-loss proof. Optional driver timing
+  retains the first 16 numeric prefixes per generation, stops extra timing at
+  saturation, and marks clock regressions unknown. Final-only protocol-v15
+  records and their terminal sidecar do not alter five-field Evidence or gates.
+  The opt-in completed-Gosched wall aggregate uses an independent monotonic
+  probe and overlaps unchanged Residual; absence or invalid clocks stay unknown.
+  It proves neither actor CPU nor Runnable time. The named optional JSON child
+  is isolated without weakening native strictness and requires same-source peers.
+- Worker expiry validates cleanup lifecycle and reservation state before using
+  a conservative atomic deadline bound to skip the online-table lock and scan.
+  The bound includes leased non-anchor sessions; a pinned overdue deadline
+  stays due until release. Login publishes earlier deadlines under the table
+  lock, while removals may leave an earlier stale bound. Actual due scans keep
+  complete-set capacity admission and recompute the retained bound in one pass.
+  This removes unnecessary lock coupling; it does not prove that an observed
+  expiry wall interval was CPU work, lock contention or VM descheduling.
+- Worker runtime tracing uses the independent default-off CLI opt-in
+  `WK_CHAT_LIFECYCLE_RUNTIME_TRACE`. A valid authenticated current failure
+  Snapshot GET or Checkpoint POST can request one process-owned asynchronous
+  export in `--work-dir`. The coordinator uses Checkpoint POSTs for periodic
+  and terminal evidence; diagnostic notification must cover that entry as
+  well as operator Snapshot GETs after the same validation. Notification and
+  export must not delay Snapshot, Checkpoint, Stop, UnexpectedExit or
+  TERM-to-KILL. The 8MiB/10s recorder settings are soft retention targets;
+  output caps are 16MiB for the private trace and 4KiB for its receipt.
+  Pending, partial, unjoined or evicted observations retain unknown coverage.
+  Expiry regions include synchronization and scheduling; Go Running intervals
+  are wall time and may include OS/VM descheduling. No CPU profiler is enabled,
+  so remaining Running time cannot be called pure scan CPU. These artifacts
+  do not change protocol15, native report counters, Evidence v3 or acceptance thresholds.
+- Optional Linux worker CPU bounds require both private driver diagnostics and
+  `WK_CHAT_LIFECYCLE_DRIVER_CPU_DIAGNOSTICS=1`. A MONOTONIC / PROCESS_CPUTIME_ID /
+  MONOTONIC sample at actual owner entry and the first native code37/38 miss
+  retains at most16 failed turns per generation. Process CPU includes all
+  threads and GC; its delta is only an upper bound on actor CPU in the enclosed
+  work interval. Low CPU alone cannot distinguish lock waits from descheduling.
+  Failed, regressing or wider-than1ms clock brackets remain unknown with raw
+  numeric bounds; this1ms diagnostic-quality rule is not an acceptance gate.
+  Post-join detached records cross a nonblocking channel into one private
+  asynchronous64KiB CLI sidecar per process. Stop never waits for its IO.
+  Neither protocol15 nor native evidence, reports, counters or gates include it.
+
+- Write-readiness proof uses actual hash mapping, replica/config fences, live
+  leader/term and node-local authority epochs, with one internally consistent
+  publication per cut. Presence generation claims may advance Controller logical
+  revision without changing this authority. Such revisions must not revoke or
+  renew the original two-second proof; observed authority ABA still revokes it.
+  This mechanism is regression-tested; the Mac full-scale startup/2h result
+  remains a separate verification, not implied by a passing seam test.
+
+- Controller Raft Store publishes one immutable last-successful durable read cut.
+  Storage reads and empty Ready avoid the writer I/O mutex; fresh quorum and the
+  actual FSM/durable-applied watermark remain required for ReadBarrier success.
+  The view owns entry headers and every ConfState slice, sharing only immutable
+  record/snapshot payload. Applied-only publication reuses headers/payloads.
+  Failed persistence and later no-op returns never publish dirty writer state;
+  this is not a live repair protocol after a fatal storage error.
+
+- Controller Raft coalesces already-waiting local proposals or buffered peer
+  Steps in separate homogeneous turns, up to 128 admissions and a 4MiB
+  accumulated encoded-byte fairness cut. The final received input may cross
+  that cut once; this is not a payload or hard memory limit. A Step turn never
+  admits a local future before its Ready is persisted/bound; the existing
+  FIFO/type tracker must not confuse peer/election entries with local proposals.
+  Every Step still updates role and retires reads on leader loss before I/O.
+  Tick, read/control scheduling and all durability/deadline checks remain.
+  Cold CONNECT and native 2h qualification require independent actual results.
+
+- Full Presence cooperative recovery retains its original FIFO and sixteen
+  physical executors, but a turn may process up to four pages. Cumulative 4,096
+  rows or 4MiB logical route bytes cause earlier yielding; the last received
+  validated page can cross a soft cut once. Save these numeric costs before
+  releasing/clearing the owned page. A full page still yields immediately;
+  empty/small owner pages can finish without repeatedly queueing behind Claim.
+  Resume clears work counters only. The original owner1s/scan2s deadlines,
+  exact owner Ends/final validation and all credits remain, including queue wait.
+
+- Full Presence startup attempts each currently routed local authority once before
+  business HTTP/Gateway admission, sharing the initial 30-second readiness budget.
+  Preparation uses ordinary recovery FIFO/member/key/metadata/result ownership,
+  sixteen physical turns and original scan/owner deadlines, with no synthetic UID.
+  Partial/unknown coverage is not global readiness or offline evidence; seed-join
+  pre-activation and restore maintenance defer this pass. Stop joins late providers.
+
+- Optional invocation summaries retain eight fixed phases: the original five, shared permission-batch/pre-append intervals, and the longest remote service91 origin RPC wrapper per original token. The last slot borrows the existing RPC metric clock (marshal/call/decode), preserves the first equal-duration fact and is independent of the retained RPC identities. Local/no-metric clocks stay unknown. It is not a sum, server time, network time, exclusive CPU or append completion. No new event-ring publication, clock, RPC, command field or UID history is added. The opt-in row ceiling is368bytes (23MiB/65536rows), with the original two fixed indexes separate; default-off construction remains absent. Private same-source capture accepts exact oldfive/seven or neweight typed phases within its unchanged output/request caps.
+- Both legacy and Full Presence RPC registration/commit preserve bounded local activation-phase/provider evidence before encoding route-not-ready or deadline status. Deadline uses a distinct fixed event; canceled and unknown errors add no activation event. Full wire status still drops source details; receiver logs use the same fixed formatter and original register-route digest, never raw identities/cause text. Token-only commit cannot invent a route digest; reads and other mutations add no activation event.
+- Chat-lifecycle attempt-link diagnostics preserve first16 confirmed-late keys and an independent16-record sample of original hot successes strictly above the configured P99 or explicit local P95 duration and before the first deadline. The explicit p999_reserve8/v1 policy reserves8 recent strictly-above-P999 successes against primary-only churn; remaining slots retain recency. Its ordinal gaps and tail limit are validated separately from legacy latest16 evidence, and exporter binding records the policy. This is selected diagnostic evidence, not a population percentile or physical-latency repair. Both borrow SDK clocks and opaque attempt keys; no UID history or native counter is added. Worker protocol19 isolates peers; P99 reportv8 and16hist remain unchanged, and the 64KiB v2 optional sidecar omits malformed new children independently. Anchors alone do not prove a product substage or archive server traces. The optional local postload exporter verifies native final fences and exited coordinator before at most18 loopback-only exact queries within8s/4MiB, joining at most16 SID21 references; it never retries or overwrites output. Its owner retains original verdict/cleanup and must invoke it before product teardown. Diagnostic overhead is not ordinary acceptance evidence.
+
+- Shared permission-read diagnostics copy at most64 original value tokens onto the existing execution context, retaining its own cancellation and no caller Trace parent. Only remote service91 envelopes get passive terminal captures: native sampling/recorder state is unchanged and unsampled references stay unknown. Summary rows retain two permission references independently of the two append references, with separate overflow and epoch/wrap fences; the eighth fixed clock slot raises raw opt-in arrays from33 to34MiB/node (oneMiB), while allocator/context overhead and RSS remain separate. The same-source postload reader shares its existing16 identity budget fairly between append21 and permission91 within the unchanged18request/8s/4MiB caps; local calls invent no RPC.
+
+- Custom local shakeout hot SENDACK may explicitly select `p95` instead of `p99`; the two are mutually exclusive and cold/formal policies remain P99; sync can select P95 only with the separately versioned paired local policy described below. Exact scalar ACK counts use denominator20 (at most5% strictly above the duration), independently of P999/1000 and the first-attempt budget. Existing fixed rings, five-minute persistence and ten-minute/1000each/fresh<=5s qualification stay unchanged.
+- Local hot-P95 with independent hot P999 reports use v9/thresholdv3 and P95-named gatev2 evidence; ordinary P99 stays v8/thresholdv2/gatev1, legacy v7 stays diagnostic-only. Strict schema/config/fraction/field matching rejects reheadered or mixed evidence; local v9 cannot enter formal/capacity continuation. Sealed failures never acquire a new policy.
+
+- An explicitly paired local shakeout/soak policy uses `hot_sendack: {p95: 600ms}`, `hot_attempt_timeout: 2s`, and `sync: {p95: 1s, p999: 3s}`. Hot P95<=600ms implies P95<=1s, so its redundant one-second condition is folded and has no active hot P999. Cold P99/P999 remain2s/5s; sync P999 remains0.1%; each P95 permits5% strictly above. Half-configurations and formal/capacity use are rejected. This policy emits reportv10/thresholdv4/gatev3; v7/v8/v9 retain their original meanings. Worker protocol19 isolates live counters, binds sync P95 to actual successful-sync histogram counts and rejects inactive-tail/drifting/regressing evidence. Optional hot samples without an active P999 use latest16 primary recency with no tail-policy label. Default LocalConfig stays unchanged, as do first-deadline/correctness/five-minute persistence/ten-minute duration and1000-per-class/five-second freshness requirements. A new policy never relabels sealed failures or proves a physical performance repair.
+
+
+## Automatic v3 format upgrade
+
+- Product startup supports registered format 1 to 2 through a verified retained cold backup, crash-atomic bounded metadata batches and final atomic format publication. All cluster nodes require matching binaries and a coordinated cold upgrade.
+- Old UID-person Channel SendBan means a UID-wide policy: project it into User state, including policy-only users, and clear that legacy source flag. Old snapshot rows and pre-policy-version TLV command replay must perform the same translation; live decoders remain strict.
+- Metadata global System 7 retains the migration cursor/witness outside Hash-Slot replacement. New Channel delete commands carry policy-version tag 8 to distinguish current semantics. Rollback restores complete per-node and external Controller generations. See `docs/development/DATA_FORMAT_UPGRADE.md`.
+
+- Inbox-source cursor Init, like group-source Init, permits at most three proposals
+  after a definite CAS rejection and fresh evidence of a newer parent with the
+  same Owner and complete subscription child. Keep the first durable consumption
+  boundary; unknown replies and changed intent never grant retry.
+
+- MQTT native `SizeBytes` is a replica-local accounting hint; canonical replay
+  binds actual payload length. After independent native and anchor verification,
+  replay imports retain a sufficient larger prepaid charge without refund or
+  grant growth. Insufficient/corrupt receipts fail closed; ordinary funding
+  continues to require exact charges. This also holds after original trimming.
+
+- Chat-lifecycle phase boundaries and metric captures share a fractional-second
+  clock; mixing their precision can make adjacent evidence rows regress. Flooring a
+  measurement end to whole seconds can exclude an already observed worker cut
+  and falsely invalidate its profile trigger against the frozen timeline.
+
+- Person-directory recovery reads must not occupy the completion scheduler. The scanner reserves one page within the same 512-task budget; the scheduler publishes completed Prepare results and handles Stop independently, joining scanner and workers before shutdown.
+
+Queued person-directory worker batches may share one existing 64-task projection
+when already available. Queue ownership is serialized only while taking a
+bounded FIFO prefix; an unfitting head remains charged to the same 512 inflight
+limit for the next worker. There is no fill timer or added worker. Public real
+cluster coverage proves 73 durable Ready fences and 146 UID generations after
+eight held successful writes and four queued 16-item requests. A trailing
+admission witnesses that the 64-task prefix was dispatched before release.
+The baseline uses four 16 waves; the candidate one 64 wave, with one trailing
+task. An 80-task prefix preserves page limits and all ownership; its trailing
+task may legally join the second 40 page. This local resource contract does not
+prove recovery of the 5000-online workload.
+
+- Shared SEND permission cohorts may publish each caller once all of its own
+  original inputs (including duplicates) have terminal, fully validated facts.
+  An unrelated node envelope must not delay that publication. The unchanged
+  stale-route retry precedes terminal publication; late callers always start
+  fresh reads. Per-input reverse links keep publication linear in original
+  inputs. Early return retains prepaid data credits until all actual workers
+  join; last cancellation and Close remain physical joins. The real three-node
+  public RPC adapter test proves independent completion, mixed-result integrity,
+  cancellation/Close and new reads. This alone does not prove the original
+  5000-online/1000-SEND/s workload passes.
+
+### Independent source admission publication
+
+Person-directory preparation consumes actual admission callbacks while independent source-node groups run. A group waits for its own admissions and retains the original 64-item RPC chunks/four origin workers. Its final fresh Ready/runtime proof remains mandatory. Cancellation does not abandon the admission owner or RPC workers. A real three-node public regression holds one successful Slot admission return for at most two seconds and checks an unrelated source can publish Ready first; this proves scheduling behavior, not original-scale recovery.
+
+## Chat-lifecycle original SEND budget
+
+- The reviewed Linux rehearsal and formal YAML use `thresholds.latency.first_attempt_timeout: 5s` for all original SENDs. Hot and cold retry waits remain 2s and 5s, with the original delays and counts. Formal P99/P999, correctness, and resource gates are unchanged. Capacity and recovery inherit the passing formal policy and reject a checkpoint with different thresholds.
+- Explicit 5s reports use v12/v6 for the formal P99 policy and v11/v5 for local paired-P95. The existing v8/v2 formal contract reads the omitted budget with its original waits and config digest. Readers reject relabeled policies and require the explicit canonical budget for the new reports.
+
+- Person-directory projection consumes completed physical UID membership
+  groups while other groups are in flight. Both memberships must succeed
+  before committing the exact source generation Ready. An early Ready result
+  does not refund task or worker ownership until the shared batch joins.
+  Membership and Ready calls share ten in-flight Slot proposal credits
+  through the projection callback context.
+
+  Retain original queued preparation groups when combining membership writes.
+  Ready commits batch all eligible tasks within a completed group so a request
+  that still has pending work does not force partial Ready writes.
+
+- Person-directory workers keep the original Prepare groups after merging queued
+  work. Mixed cohorts join at most two Ready workers with the membership wave's
+  existing ten Slot proposal credits. A slow Ready return cannot stall membership
+  publication for another group. Release task capacity only after both paths join.
 
 ## Link-U fork and upstream merge
 
-This fork keeps signed device credentials and v3 CMD sync, exact red-dot unread counts, personal-send authorization, and durable webhook outbox semantics. Do not replace these with upstream legacy-token provisioning, UID-only CMD acknowledgements or self-send badge resets. Historical table 6/16 and credential FSM 52/53 are reserved by the fork; new UID CMD table 29 and ordinary read/hide FSM 200/201 avoid upstream collisions. Channel codecs 13/14 retain Topic and route fences; deploy matched node binaries. See `docs/development/linku-upstream-merge/TASKS.md` for evidence and external acceptance boundaries.
+This fork keeps signed device credentials and v3 CMD sync, exact red-dot unread counts, personal-send authorization, durable webhook outbox semantics and presence credential fences. Do not replace these with upstream legacy-token provisioning, UID-only CMD acknowledgements or self-send badge resets. Historical table 6/16 and credential FSM 52/53 are reserved by the fork; new UID CMD table 29 and ordinary read/hide FSM 200/201 avoid upstream collisions. Channel codecs 13/14 retain Topic and route fences; deploy matched node binaries. See `docs/development/linku-upstream-merge/TASKS.md` for evidence and external acceptance boundaries.
 
 Go-embedded Manager and Chat Demo distributions are versioned source artifacts. Keep their narrow `.gitignore` exceptions and commit every newly hashed chunk after building. Validate asset serving from a clean tracked checkout; ignored local bundles can hide missing published files.

@@ -229,16 +229,23 @@ func (s *Suite) StartSingleNodeCluster(opts ...Option) *StartedNode {
 	}
 	require.NoError(s.t, process.Start())
 	node := &StartedNode{Spec: spec, Process: process}
+	if usesDefaultManagerAuth(spec) {
+		registerDefaultManagerAuthHost(s.t, spec.ManagerAddr)
+	}
 	registerStartedNodeCleanup(s.t, node)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_, readyErr := process.WaitHTTPReady(ctx, spec.APIAddr, "/readyz")
+	if readyErr != nil {
+		captureStuckNodeForDiagnostics(process)
+	}
 	require.NoError(s.t, readyErr, process.DumpDiagnostics())
 	if nodeTokenAuthEnabled(spec) {
 		require.NoError(s.t, process.WaitTCPReady(ctx, spec.GatewayAddr), process.DumpDiagnostics())
-	} else {
-		require.NoError(s.t, process.WaitWKProtoReady(ctx, spec.GatewayAddr), process.DumpDiagnostics())
+	} else if err := process.WaitWKProtoReady(ctx, spec.GatewayAddr); err != nil {
+		captureStuckNodeForDiagnostics(process)
+		require.NoError(s.t, err, process.DumpDiagnostics())
 	}
 
 	return node
@@ -296,6 +303,9 @@ func (s *Suite) StartStaticCluster(nodeCount int, opts ...Option) *StartedCluste
 	for _, spec := range specs {
 		process := &NodeProcess{Spec: spec, BinaryPath: s.binaryPath}
 		require.NoError(s.t, process.Start())
+		if usesDefaultManagerAuth(spec) {
+			registerDefaultManagerAuthHost(s.t, spec.ManagerAddr)
+		}
 		if options.tcpPartition != nil {
 			options.tcpPartition.register(spec.ID, process)
 		}
@@ -353,6 +363,9 @@ func (c *StartedCluster) StartSeedJoinNode(t testing.TB, cfg SeedJoinNodeConfig)
 	defer cancel()
 	observation, err := started.Process.WaitHTTPReady(ctx, started.Spec.APIAddr, "/readyz")
 	c.lastReadyz[started.Spec.ID] = observation
+	if err != nil {
+		captureStuckNodeForDiagnostics(started.Process)
+	}
 	require.NoError(t, err, c.DumpDiagnostics())
 
 	return started
@@ -395,6 +408,9 @@ func (c *StartedCluster) StartSeedJoinNodeNoWait(t testing.TB, cfg SeedJoinNodeC
 
 	process := &NodeProcess{Spec: spec, BinaryPath: c.binaryPath}
 	require.NoError(t, process.Start())
+	if usesDefaultManagerAuth(spec) {
+		registerDefaultManagerAuthHost(t, spec.ManagerAddr)
+	}
 	c.Nodes = append(c.Nodes, StartedNode{Spec: spec, Process: process})
 	if c.lastReadyz == nil {
 		c.lastReadyz = make(map[uint64]HTTPObservation)
@@ -414,6 +430,8 @@ func (c *StartedCluster) WaitHTTPReady(ctx context.Context) error {
 		observation, err := node.Process.WaitHTTPReady(ctx, node.Spec.APIAddr, "/readyz")
 		c.lastReadyz[node.Spec.ID] = observation
 		if err != nil {
+			// The failing node is the stuck one: keep its stacks (issue #1098).
+			captureStuckNodeForDiagnostics(node.Process)
 			return fmt.Errorf("node %d http not ready: %w", node.Spec.ID, err)
 		}
 	}
@@ -431,6 +449,9 @@ func (c *StartedCluster) WaitClusterReady(ctx context.Context) error {
 			err = node.Process.WaitTCPReady(ctx, node.Spec.GatewayAddr)
 		} else {
 			err = node.Process.WaitWKProtoReady(ctx, node.Spec.GatewayAddr)
+			if err != nil {
+				captureStuckNodeForDiagnostics(node.Process)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("node %d wkproto not ready: %w", node.Spec.ID, err)

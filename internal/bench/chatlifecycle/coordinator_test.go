@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -775,7 +776,7 @@ func coordinatorSnapshotFixture(fence WorkerFence, sequence uint64, uptime time.
 func configureFastCoordinatorCutoff(cfg *Config) {
 	cfg.Observation.Cadence = 250 * time.Millisecond
 	cfg.Thresholds.Timeline = TimelineThresholds{
-		Warmup: 100 * time.Millisecond, Checkpoint: 500 * time.Millisecond, Final: 750 * time.Millisecond,
+		LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: 500 * time.Millisecond, Final: 750 * time.Millisecond,
 	}
 }
 
@@ -1099,6 +1100,127 @@ func TestCoordinatorStopRequestDoesNotCancelInflightPeriodicCheckpoint(t *testin
 	}
 }
 
+func TestCoordinatorNaturalCutoffJoinsInflightPeriodicCheckpoint(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		outcome CoordinatorOutcome
+		code    CoordinatorCode
+	}{
+		{"completes", CoordinatorCompleted, CoordinatorCodeCompleted},
+		{"round deadline", CoordinatorHarnessInvalid, CoordinatorCodeCheckpoint},
+		{"observed product failure", CoordinatorProductFailure, CoordinatorCodeObserver},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testCoordinatorCutoffWithPeriodicCheckpoint(t, test.outcome, test.code)
+			})
+		})
+	}
+}
+
+func testCoordinatorCutoffWithPeriodicCheckpoint(t *testing.T, want CoordinatorOutcome, code CoordinatorCode) {
+	t.Helper()
+	cfg := LocalConfig()
+	cfg.RunID = "coordinator-natural-cutoff-periodic-checkpoint"
+	configureFastCoordinatorCutoff(&cfg)
+	clock := newManualCoordinatorClock(time.Unix(1_700_100_000, 0))
+	entered, release := make(chan struct{}), make(chan struct{})
+	observationStopped, productFailure := make(chan struct{}), make(chan struct{})
+	var log []string
+	workers := make([]CoordinatorWorker, coordinatorWorkerCount)
+	for id := range workers {
+		worker := &recordingCoordinatorWorker{id: uint64(id), log: &log}
+		workers[id] = worker
+		if id == 0 {
+			workers[id] = &blockingPeriodicCheckpointCoordinatorWorker{
+				recordingCoordinatorWorker: worker, entered: entered, release: release,
+			}
+		}
+	}
+	hooks := newRecordingCoordinatorRunHooks()
+	coordinator, err := NewCoordinator(CoordinatorOptions{
+		Generation: 96,
+		Preflight: coordinatorPreflightFunc(func(context.Context, Config) PreflightResult {
+			return PreflightResult{Outcome: PreflightPass, Code: PreflightCodeOK}
+		}),
+		Setup:   coordinatorSetupFunc(func(context.Context, Config) error { return nil }),
+		Workers: workers,
+		Observer: coordinatorObserverFunc(func(ctx context.Context, _ Config) ObserverResult {
+			defer close(observationStopped)
+			select {
+			case <-productFailure:
+				return ObserverResult{Outcome: ObserverProductFailure, Code: ObserverCodeServiceHealth}
+			case <-ctx.Done():
+				return ObserverResult{Outcome: ObserverStopped, Code: ObserverCodeStopped}
+			}
+		}),
+		Clock: clock, Hooks: hooks,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() {
+		cancel()
+		synctest.Wait()
+	}()
+	results := make(chan CoordinatorResult, 1)
+	go func() { results <- coordinator.Run(ctx, cfg) }()
+
+	var start CoordinatorRunStart
+	synctest.Wait()
+	select {
+	case start = <-hooks.started:
+	case result := <-results:
+		t.Fatalf("coordinator ended before start: %s/%s", result.Outcome, result.Code)
+	default:
+		t.Fatal("coordinator did not reach the measured clock")
+	}
+	clock.advance(cfg.Observation.Cadence)
+	synctest.Wait()
+	select {
+	case <-entered:
+	default:
+		t.Fatal("coordinator did not begin a periodic checkpoint")
+	}
+	// The run is blocked in its status select with the periodic checkpoint pending.
+	cutoff := start.StartedAt.Add(cfg.measuredDuration())
+	clock.setNowAndQueue(cutoff, map[time.Duration]time.Time{cfg.Observation.Cadence: cutoff})
+	synctest.Wait()
+	select {
+	case <-observationStopped:
+		t.Fatal("natural cutoff canceled the pending checkpoint")
+	default:
+	}
+	switch want {
+	case CoordinatorCompleted:
+		close(release)
+	case CoordinatorProductFailure:
+		close(productFailure)
+	case CoordinatorHarnessInvalid:
+		time.Sleep(coordinatorDefaultRoundTime)
+	}
+	synctest.Wait()
+	select {
+	case result := <-results:
+		if result.Outcome != want || result.Code != code {
+			t.Fatalf("natural cutoff result = %s/%s, want %s/%s", result.Outcome, result.Code, want, code)
+		}
+	default:
+		t.Fatal("natural cutoff did not finish")
+	}
+	select {
+	case final := <-hooks.finalized:
+		if want != CoordinatorCompleted || final.Decision != CoordinatorCompleted || len(final.FinalSnapshots) != coordinatorWorkerCount {
+			t.Fatalf("unexpected natural final cut: %+v", final)
+		}
+	default:
+		if want == CoordinatorCompleted {
+			t.Fatal("natural cutoff did not finalize all workers")
+		}
+	}
+}
+
 func TestCoordinatorStopRequestAllowsTerminalCheckpointToUseCleanupBudget(t *testing.T) {
 	const (
 		roundTimeout   = 20 * time.Millisecond
@@ -1286,6 +1408,7 @@ type recordingCoordinatorRunHooks struct {
 	cuts             chan CoordinatorEvidenceCut
 	finalized        chan CoordinatorFinalCut
 	terminalDecision CoordinatorOutcome
+	terminalError    error
 }
 
 func newRecordingCoordinatorRunHooks() *recordingCoordinatorRunHooks {
@@ -1303,6 +1426,9 @@ func (h *recordingCoordinatorRunHooks) Begin(_ context.Context, start Coordinato
 func (h *recordingCoordinatorRunHooks) Observe(_ context.Context, cut CoordinatorEvidenceCut) (CoordinatorOutcome, error) {
 	h.cuts <- cut
 	if cut.Kind == CoordinatorCutTerminal {
+		if h.terminalError != nil {
+			return "", h.terminalError
+		}
 		if h.terminalDecision != "" {
 			return h.terminalDecision, nil
 		}
@@ -1590,7 +1716,7 @@ func TestCoordinatorHealthyObservationCompletesOnlyAtFinalCutoff(t *testing.T) {
 	cfg.RunID = "coordinator-final-cutoff"
 	cfg.Observation.Cadence = 500 * time.Millisecond
 	cfg.Thresholds.Timeline = TimelineThresholds{
-		Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 2500 * time.Millisecond,
+		LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 2500 * time.Millisecond,
 	}
 	observerFixture := newObserverFixture(cfg)
 	coordinatorClock := newManualCoordinatorClock(time.Unix(1_700_000_000, 0))
@@ -2201,7 +2327,7 @@ func TestCoordinatorCheckpointRoundUsesOneConcurrentDeadline(t *testing.T) {
 	cfg.RunID = "coordinator-checkpoint-round"
 	cfg.Observation.Cadence = 500 * time.Millisecond
 	cfg.Thresholds.Timeline = TimelineThresholds{
-		Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
+		LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
 	}
 	clock := newManualCoordinatorClock(time.Unix(1_700_000_000, 0))
 	observerStarted := make(chan struct{})
@@ -2262,7 +2388,7 @@ func TestCoordinatorOuterCancellationDuringControlRoundIsStopped(t *testing.T) {
 			cfg.RunID = "coordinator-cancel-" + string(stage)
 			cfg.Observation.Cadence = 500 * time.Millisecond
 			cfg.Thresholds.Timeline = TimelineThresholds{
-				Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
+				LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
 			}
 			gate := newCoordinatorCancellationGate()
 			log := []string{}
@@ -2586,7 +2712,7 @@ func TestCoordinatorStageFailureBeforeOuterCancellationKeepsStageFailure(t *test
 			cfg.RunID = "coordinator-failure-before-cancel-" + string(stage)
 			cfg.Observation.Cadence = 500 * time.Millisecond
 			cfg.Thresholds.Timeline = TimelineThresholds{
-				Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
+				LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
 			}
 			gate := newCoordinatorFailureCancellationGate()
 			log := []string{}
@@ -2664,7 +2790,7 @@ func TestCoordinatorStageEvidenceSurvivesCancelBeforeResultSampling(t *testing.T
 				cfg.RunID = "coordinator-cancel-before-sample-" + evidenceName + "-" + string(stage)
 				cfg.Observation.Cadence = 500 * time.Millisecond
 				cfg.Thresholds.Timeline = TimelineThresholds{
-					Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
+					LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 1500 * time.Millisecond,
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
@@ -2854,7 +2980,7 @@ func TestCoordinatorGrantRoundRecoversLateWorkerRuntimeClassification(t *testing
 	}
 	coordinator := &Coordinator{workers: workers, roundTimeout: roundTimeout}
 
-	disposition, failure := coordinator.deliverGrant(
+	disposition, failure, _ := coordinator.deliverGrant(
 		context.Background(), assignments, request, roundTimeout,
 	)
 	if disposition != coordinatorRoundStageFailed {
@@ -3214,7 +3340,7 @@ func TestCoordinatorFinalCutoffCannotBypassQueuedStaleGrant(t *testing.T) {
 	cfg.RunID = "coordinator-cutoff-stale-grant"
 	cfg.Observation.Cadence = 500 * time.Millisecond
 	cfg.Thresholds.Timeline = TimelineThresholds{
-		Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 2500 * time.Millisecond,
+		LatencyWarmup: 100 * time.Millisecond, Warmup: 100 * time.Millisecond, Checkpoint: time.Second, Final: 2500 * time.Millisecond,
 	}
 	startedAt := time.Unix(1_700_000_000, 0)
 	clock := newManualCoordinatorClock(startedAt)
@@ -3553,14 +3679,10 @@ func (w *lateRuntimeClassificationCoordinatorWorker) Grant(ctx context.Context, 
 	if w.id != 0 {
 		return w.recordingCoordinatorWorker.Grant(ctx, request)
 	}
-	w.once.Do(func() {
-		go func() {
-			<-ctx.Done()
-			time.Sleep(10 * time.Millisecond)
-			close(w.terminal)
-		}()
-	})
 	<-ctx.Done()
+	// Publish the generation-owned result after the caller deadline, before
+	// status recovery starts. Its availability must not race the poll budget.
+	w.once.Do(func() { close(w.terminal) })
 	return WorkerGrantResponse{}, ctx.Err()
 }
 

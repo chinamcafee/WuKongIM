@@ -11,7 +11,228 @@ move those entries into a version section named for that exact tag.
 - Integrate upstream membership directories, message updates/events, MQTT and backup tooling while retaining signed device credentials, exact unread counts, device CMD sync, personal send authorization and durable webhooks. / 合并上游成员目录、消息更新与事件、MQTT 和备份能力，同时保留链卿签名凭据、精确未读、设备 CMD 同步、好友发送鉴权和可靠回调。
 - Notify batching is optional with a default of one item; original outbox event identities survive retry and replay. / 通知批量发送默认单条兼容；原 outbox 事件身份在重试与重放中保持稳定。
 
+- Merge upstream WuKongIM v3.0.0 while retaining every Link-U business contract: signed device credentials and rotation/takeover distinction, device-level CMD cursors, exact red-dot unread, personal send authorization, durable webhook outbox, Channel expire TLV and presence credential fences. / 合并上游 WuKongIM v3.0.0，完整保留链卿业务契约：签名设备凭据及轮换/接管区分、设备级 CMD 游标、精确红点未读、好友发送鉴权、可靠回调 Outbox、频道过期 TLV 与在线状态凭据围栏。
+
+## [v3.0.0] - 2026-11-30
+
+### ⚠️ Breaking Changes / 破坏性变更
+
+- **Breaking:** First general-availability release of WuKongIM v3. Docker tags `latest`, `3`, and `3.0` now point to `3.0.0`. WuKongIM v3 uses a cluster-native storage layout, 256-hash-slot architecture, and `wukongim.toml` configuration; v2 clusters require an offline backup and `wkcli migrate` before upgrading and cannot roll back in place. / **破坏性变更**：WuKongIM v3 首个正式版发布，Docker 的 `latest`、`3` 与 `3.0` 标签现切换至 `3.0.0`。v3 采用集群原生存储格式、256 哈希槽架构及 `wukongim.toml` 配置，v2 集群需先停机备份并通过 `wkcli migrate` 离线迁移，不支持原地回滚。
+
+- **Breaking:** Disabled Manager authentication now closes the management APIs and MCP endpoint. The browser shows setup instructions. Configure Manager users and JWT authentication before upgrading scripts that use these endpoints. / **兼容性变更**：关闭 Manager 认证后，管理 API 与 MCP 入口均拒绝访问，浏览器显示启用指引。依赖这些入口的脚本需先配置管理账号和 JWT 认证。
+
+### 🐛 Bug Fixes / 问题修复
+
+- Fix Manager realtime monitor PromQL false alerts and >100% ratios by excluding zero-capacity pools, normal diagnostic sampling skips (`sampled_out`), and benign delivery/presence result labels, using `max` for cluster-wide node lifecycle/freshness gauges, and widening chart Y-axis labels to avoid clipping. / 修复 Manager 实时监控 PromQL 误报与超 100% 占比问题：过滤容量为 0 的无界队列/工作池、排除正常的诊断采样跳过（`sampled_out`）以及投递/在线状态维护的成功结果标签，对集群级节点状态/健康指标改用 `max` 聚合，并加宽图表 Y 轴避免数值裁切。
+
+- Fix a buffer lifetime issue in macOS process CPU, memory, and thread sampling. / 修复 macOS 采集进程 CPU、内存和线程数时的缓冲区生命周期问题。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- Upgrading from `v3.0.0-beta.*`: back up data directories and configure Manager users and JWT authentication if your tooling calls Manager APIs or `/mcp`. Once every node runs a version with durable Channel authority promises (`cluster.channel_promise.activated`), rolling back to earlier beta versions is not supported. / 从 `v3.0.0-beta.*` 升级：请先备份数据目录；若脚本调用管理 API 或 `/mcp`，请先启用 Manager 账号和 JWT 认证。所有节点升级并自动激活持久 Channel authority promise（`cluster.channel_promise.activated`）后，不支持回滚至更早的 beta 版本。
+
+## [v3.0.0-beta.30] - 2026-11-24
+
+### 🐛 Bug Fixes / 问题修复
+
+- Update the Go networking dependencies in WuKongIM and its embedded Prometheus build to fix CVE-2026-78661. / 更新 WuKongIM 和内嵌 Prometheus 的 Go 网络依赖，修复 CVE-2026-78661。
+
+- Bound the node-local cache for Channel routes that can be reloaded from authority, while preserving stale-route and migration checks. / 限制可从权威读取重建的频道路由缓存，保留过期路由和迁移检查。
+
+- Use a five-second original SEND deadline in the Linux chat-lifecycle rehearsal and formal profiles while retaining the existing retry waits and acceptance thresholds. / Linux 聊天生命周期演练和正式验收的首发 SEND 等待设为五秒，保留原重试等待和验收门禁。
+
+- Preserve the original failure and stopped Worker evidence in both final reports when a formal soak stops early. / 正式长测提前停止时，JSON 和 Markdown 终态报告保留原始失败原因和已停止的 Worker 证据。
+
+- Reduce memory retained by Channel routes, committed retries, sparse idempotency filters, and completed mailbox batches. Bound the person recipient metadata cache and keep group recipient reads authoritative. / 减少频道路由、已提交命令重试证明、稀疏幂等过滤器和已完成批次的内存驻留，限制私聊收件人元数据缓存，群聊继续读取权威元数据。
+
+- Release evicted diagnostic index keys from the reused FIFO storage. / 诊断索引淘汰旧键时释放复用队列中的引用。
+
+- Pause scheduled session expiry at the end of a chat-lifecycle rehearsal and let pending replacements finish before checking the online target. If readiness times out, write the failure report from the drained workers once their complete evidence is available. / 聊天生命周期演练到期后暂停计划轮换，先完成已有补位再校验在线目标；就绪超时时，用完整的 Worker 排空证据生成失败报告。
+
+- Finish an in-flight chat-lifecycle checkpoint at natural cutoff before stopping the observer, so bounded checkpoint work can complete and the final report can be written. / 聊天生命周期测试自然到期时先完成在途检查点，再停止观察器，避免收尾证据被提前取消。
+
+- Preserve the last complete cloud process sample when systemd or procfs cannot verify a process, so a transient read failure does not end chat-lifecycle testing as a server crash. / 云端进程采集暂时失败时保留上一份完整样本，避免聊天生命周期测试误报服务崩溃。
+
+- Count a person Channel's first metadata create once in chat-lifecycle benchmarks when it enters the active set after its initial SENDACK. / 聊天生命周期压测中，私聊在收到首条 SENDACK 后转入热集时，首次元数据创建只计一次。
+
+- Verify and reuse an exact pre-staged Cloud Deployment archive when the runner transfer is slow. / 云部署传输较慢时，可校验并复用已预传的完整部署包。
+
+- Reduce Alibaba Cloud Lease quote discovery time using up to two independent offer lookups, with the same pricing and freshness checks. / 阿里云租约报价最多并行查询两个独立候选，加快发现，保留原价格和有效期校验。
+
+- Refresh the reviewed Alibaba Cloud EIP billing evidence used for Cloud Lease quotes. / 更新 Cloud Lease 报价所用的阿里云 EIP 计费依据。
+
+- Foreground MQTT metadata reads rejected after a Slot route change retry once through the current authority within the original request deadline. / MQTT 前台元数据读取因 Slot 路由切换而被拒绝时，会在原请求时限内通过当前权威重试一次。
+
+- Local paired-P95 diagnostics can explicitly use a five-second first SEND attempt in every phase, with separate report versions and unchanged retry waits and latency gates. / 本地配对 P95 诊断支持显式设置所有阶段首发 5 秒，以独立报告版本记录，重试等待与延迟门禁保持不变。
+
+- Personal whitelist additions prepare both users' Memberships and refresh only the whitelist owner's conversation activation, preserving existing read and hidden-history boundaries. / 添加个人白名单时确保双方 Membership，并刷新白名单所属用户的会话激活时间，保留已有已读位置和历史隐藏边界。
+
+- Refresh conversation activation when setting or clearing unread counts, including already-current read positions; preserve monotonic read and hidden-history boundaries. / 设置或清除未读数时同步刷新会话激活时间，已读位置不变时同样生效，并保留单调已读位置和历史隐藏边界。
+
+- Prioritize person conversations when `activated_at` is zero in legacy `/conversation/sync`, including candidate selection beyond the first 1,000 raw memberships. / 旧版 `/conversation/sync` 在激活时间为零时优先选择并返回个人会话，避免私聊被前 1000 条原始成员目录记录挤出候选范围。
+- MQTT replay recovery now retains sufficient prepaid storage when canonical payload sizes differ from native accounting hints, avoiding a spurious log conflict during subscription. Existing capacity remains charged and underfunded imports still fail. / MQTT 回放恢复在规范化 payload 大小与原始记账提示不同的情况下保留足额预留，避免订阅时误报日志冲突；已有额度不退款，预留不足仍拒绝导入。
+
+- MQTT inbox subscriptions now tolerate unrelated Session updates during cursor initialization, avoiding needless disconnects after quota cleanup. Retries require definite CAS rejection and preserve the original owner, intent and consumption boundary. / MQTT 收件箱订阅初始化游标时可处理无关 Session 更新，避免配额清理后的重新订阅被误断开；重试仅限明确的 CAS 拒绝，并保留原 Owner、订阅意图和消费边界。
+
+- MQTT-protected sends now repair a lagging funded replica instead of reporting full storage when its previous original has not arrived yet. Exact funding and capacity limits remain enforced. / MQTT 受保护消息的副本已预留额度但尚未收到上一条原始日志时，改为触发现有副本修复，避免误报存储背压；保留精确资金凭据和容量限制。
+
+- Nodes now register reconstructed MQTT storage debt before reporting write readiness, preventing startup messages from being rejected while waiting for the periodic health loop. Existing capacity limits and recovery of accepted messages are preserved. / 节点在报告写就绪前登记重建出的 MQTT 存储债务，避免启动后的消息因等待周期健康检查而被拒绝；保留原有容量限制和已接收消息的恢复能力。
+
+- MQTT preview startup avoids reclamation-index writes for authoritatively empty Session tables and already certified indexes, reducing interference with the first messages while preserving historical backfill and cleanup checks. / MQTT 预览功能启动时跳过已由权威快照证明为空或已有完整覆盖证明的会话回收索引写入，减少对首批消息的干扰，同时保留历史索引回填和回收校验。
+
+- MQTT preview cleanup now gives replicated reclamation-index backfill the remaining scan-turn budget, preventing the shorter read timeout from repeatedly interrupting valid commits on slower disks. / MQTT 预览功能的会话回收索引构建改用本轮扫描的剩余时间，避免在磁盘较慢时被更短的读取超时反复中断。
+
+- Channel-scoped Manager message queries now work through nodes that do not host the Channel or its metadata replicas by reading committed history from the Channel leader; pagination and retention boundaries are preserved. / 管理后台按频道查询消息时改为读取 Channel leader 的已提交历史，修复从未保存该频道或元数据副本的节点查询不到消息的问题，保留原有分页和消息保留边界。
+
+- The Manager goroutine monitor no longer reports the cluster module as critical on every multi-node cluster. Slot leader refresh ran local and remote loops under one single-instance task; they are now tracked as separate tasks. / 修复管理后台 goroutine 监控在多节点集群中总是把 cluster 模块报为 critical 的问题：slot leader 刷新的本地循环和远端循环此前共用一个单实例任务，现在分开记录。
+- Message retention advances again on replicated Channels. Since v3.0.0-beta.1, the Manager retention API stayed `blocked: min_isr_match_offset` on every multi-replica Channel, and physical cleanup never deleted on the leader. Durable-quorum replication now records each replica's proven durable position, and retention advances once every ISR replica has proven the boundary. / 修复多副本 channel 的消息保留无法推进的问题：自 v3.0.0-beta.1 起，管理后台推进保留位置在多副本 channel 上一直报 `blocked: min_isr_match_offset`，leader 上的物理清理也从不执行；现在 durable quorum 复制会记录每个副本已证明持久化的位置，所有 ISR 副本都证明到达后即可推进。
+- A dynamic data node that restarts while it is leaving (during scale-in) now finishes starting and resumes draining. Previously its startup waited forever for a re-join the Controller rejects, and healthy nodes could then reject client connections while presence activation waited on it. / 修复缩容过程中处于 leaving 状态的动态数据节点重启后无法完成启动的问题：此前它会无限等待一次会被 Controller 拒绝的重新加入，健康节点上的 presence 激活也会因等待它而拒绝客户端连接；现在它会正常启动并继续排空。
+- Client connections no longer fail cluster-wide with "stale generation" after a leaving dynamic node restarts. The restarted node stopped learning the leaders of Slots already drained away from it, so it rejected every presence recovery round as an owner. / 修复处于 leaving 状态的动态节点重启后全集群客户端连接因 "stale generation" 失败的问题：重启后的节点不再获取已迁出 Slot 的 leader，作为 presence owner 会拒绝每一轮恢复；现在它会继续获取这些 leader。
+- Restore Channel writes when the leader stops while a replica replacement is verifying its already-committed membership; the replacement now completes and normal leader failover proceeds instead of returning `503 retry required` until the old leader returns. No data format or protocol change. / 修复副本替换在校验已提交成员时 leader 宕机导致频道持续返回 `503 retry required` 的问题：该替换任务改为直接完成，随后照常进行 leader 故障转移；数据格式与协议不变。
+
+### 🔧 Improvements / 改进
+
+- In single-record WKProto SEND mode, unrelated Channels can prepare concurrently even when they hash to the same gateway shard. / 单条分批发送时，不同频道即使落到同一网关分片也可并行准备，减少 SENDACK 排队。
+
+- On one WKProto connection, admitted SENDs to different Channels can prepare, commit and acknowledge independently. Admitted SENDs retain per-Channel order. Match each ACK by client sequence, including immediate overload rejections. / 同一 WKProto 连接中，不同频道已受理的 SEND 可以独立准备、提交和确认。同频道已受理的 SEND 保持顺序。请用客户端序列号匹配回执，包括立即返回的过载拒绝。
+
+- Persist already-batched replica authority promises together, reducing cold Channel activation writes while preserving synchronous durability and stale-writer fencing. / 合并持久化同一批副本权威承诺，减少冷频道激活写入；保留同步持久化与旧权威写入拒绝语义。
+
+- Isolate metadata application by Channel so a slow activation cannot hold unrelated Channels behind the same shard lock. Same-Channel ordering, authority fences and request deadlines are preserved. / 按频道隔离元数据应用，避免慢激活通过共享分片锁阻塞其他频道；保留同频道顺序、权威栅栏和请求时限。
+
+- Keep membership results moving while another request in the same directory worker cohort is waiting for a Ready reply. The original per-request durability and Slot proposal budget still apply. / 同一目录工作批次中，某请求等待 Ready 返回时，其他请求仍可处理已持久化的成员结果。保留每个请求的持久化校验与原 Slot 提案额度。
+
+- Let independent person-directory requests finish preparation as their membership and Ready records commit, while keeping Ready writes batched within each queued request. / 按原入队请求组批量提交私聊目录 Ready，已完成的独立准备请求可先返回。
+
+- Share an available directory execution slot across already-queued cold preparation batches, within the existing 128-item bound; retain the 32-item low-load target and original eight execution slots. / 冷目录准备积压时合并已排队批次，沿用单次128项上限；保留低负载32项目标和原有8个执行额度。
+
+- Dispatch independent person-channel source preparation as its own admission finishes; preserve fresh Ready proofs and existing concurrency limits. / 独立个人频道来源的准入完成后即可继续目录准备，不等待无关来源；保留新鲜 Ready 证明与原并发上限。
+
+- Return completed SEND permission callers without waiting for unrelated node replies in their shared batch; preserve fresh authority checks, data budgets and physical cleanup. / 共享资格读取中，已完整验证的请求可先返回，不再等待无关节点回复；保留新鲜权威校验、数据额度和实际任务收尾。
+
+- Combine already-queued directory tasks within the existing 64-task page to avoid repeated membership and completion writes, without waiting for more work. / 合并已排队目录任务，减少重复成员关系与完成标记写入；沿用64项上限，不增加收集等待。
+
+- Coalesce already-queued, contiguous Slot metadata applies to avoid repeated synchronous writes under backlog; preserve durable results, queue bounds and existing timeouts. / 积压时合并同一 Slot 已排队且连续的元数据应用，减少重复同步写；保留持久化结果、队列容量和原超时。
+
+- Keep completed person-directory preparation responsive while recovery scans wait for storage; preserve task bounds, durability and existing timeouts. / 恢复扫描等待存储时，已完成的个人目录准备仍可及时返回；保留任务容量、持久化要求和原超时。
+
+- Webhook E2E receive failures now retain bounded callback, client queue, online-state, metric and node-log evidence while preserving the original receive deadline. / Webhook E2E 接收失败时保留有界的回调、客户端队列、在线状态、指标及节点日志证据，原有接收时限不变。
+
+- Three-node smoke evidence now preserves fractional-second phase boundaries and metric timestamps, preventing a last-second throughput observation from being excluded from the final timeline. / 三节点冒烟检查的阶段边界和指标时间戳保留亚秒精度，避免最后一秒内已观察到的吞吐采样被最终时间线排除。
+
+- Presence batch-cancellation integration checks now use prepaid result fixtures so the required shared batch forms even on single-CPU runners; cancellation and publication assertions are unchanged. / Presence 批量取消集成检查改用预付结果额度的夹具，确保单 CPU 环境也能形成所需共享批次；保留取消隔离与发布断言。
+
+- MQTT lifecycle integration checks now retry the explicit stale-read-route response within their existing cleanup deadline while retaining exact pending-message and owner-drain assertions. / MQTT 生命周期集成检查在原有清理时限内重试明确的读取路由失效响应，保留待处理消息和 Owner 清理的精确断言。
+
+- Nightly recovery checks now synchronize with committed Channel authority and completed background work, recognize explicit retryable recovery responses, and allow a second Raft election after split voting while retaining exact durability checks. Integration packages run separately to avoid cross-package contention on fixed latency gates. / Nightly 恢复检查改为等待已提交的 Channel 权威状态和后台工作完成，只重试明确允许恢复重试的响应，并为同票后的第二轮 Raft 选举保留有界时间，同时保持精确的持久化断言。集成测试包分别执行，避免包间资源争用干扰固定延迟检查。
+
+- Nightly MQTT.js quickstart checks now install the pinned example dependencies before running the selected E2E shard. / Nightly 的 MQTT.js 快速入门检查会先安装锁定的示例依赖，再运行对应 E2E 分片。
+
+- A Channel leader change no longer consumes a `message_seq`. Previously each leader change on a non-empty multi-replica Channel wrote a hidden authority barrier, so clients saw gaps such as 3 → 5 after failover. Each replica now stores a durable authority promise outside the message log instead. The cluster switches over automatically, once and permanently, after every node runs a version that supports it (log event `cluster.channel_promise.activated`); until then behavior is unchanged and rollback stays possible. **After activation, rolling back to an earlier version is not supported.** Gaps already in existing history are left as they are. / Channel leader 切换不再占用 `message_seq`：此前非空多副本 channel 每次切换 leader 都会写入一条隐藏的 authority barrier，故障转移后客户端会看到 3 → 5 这样的空洞；现在改为每个副本在消息日志之外保存持久的 authority 承诺。所有节点都升级到支持该功能的版本后，集群会自动、一次性且永久地切换（日志事件 `cluster.channel_promise.activated`）；切换前行为不变，仍可回滚。**激活后不支持回滚到更早版本。** 已有历史中的空洞保持原样。
+
+- Presence diagnostics: a node that rejects a presence recovery round as an owner now logs `presence_owner_begin_rejected` with a fixed `owner_reject_reason` (for example `no_slot_leader`, `roster_not_current` or `own_boot_not_in_owner_set`), and stale-generation login failures keep their recovery evidence in the gateway log. / Presence 诊断：节点作为 owner 拒绝 presence 恢复时会记录 `presence_owner_begin_rejected` 及固定的 `owner_reject_reason`（如 `no_slot_leader`、`roster_not_current`、`own_boot_not_in_owner_set`）；因 stale generation 失败的登录在网关日志中保留恢复证据。
+
+- Controller writes now fsync only the Raft WAL once per entry instead of eight times; Controller metadata and cluster state files become checkpoints written before log compaction, periodically and on shutdown. A 256-hash-slot single-node cluster on a slow-fsync disk now becomes ready in about 5–6 s instead of about 26 s, removing intermittent startup timeouts. No data format, protocol or configuration change; rollback to earlier v3 versions remains supported. / Controller 每条日志的 fsync 从 8 次降为 1 次（仅 Raft WAL），元数据和集群状态文件改为检查点，在日志压缩前、定期和关闭时写入。fsync 较慢的磁盘上，256 哈希槽单节点集群启动就绪从约 26 秒缩短到约 5–6 秒，消除偶发的启动超时；数据格式、协议和配置均不变，仍可回滚到更早的 v3 版本。
+
+- Manager now downloads only the active language's text, cutting the login page's initial JavaScript by about a third (222 KB to 148 KB gzip), and shows Chinese labels for MQTT, storage, startup readiness and diagnostics node configuration entries. / 管理后台只加载当前语言的文案，登录页首屏 JavaScript 减少约三分之一（gzip 222 KB 降至 148 KB）；节点配置页补全 MQTT、存储、启动就绪与诊断配置项的中文标签。
+
+## [v3.0.0-beta.27] - 2026-11-04
+
+### 🔧 Improvements / 改进
+
+- Automatically upgrade registered v3 format-1 node directories before startup, retaining verified cold backups and crash-resumable metadata progress; preserve legacy UID bans through snapshot and Raft recovery. Requires a coordinated cold upgrade of all nodes. / 启动前自动迁移已登记的 v3 格式 1 数据，保留校验冷备并支持中断续跑；快照及 Raft 恢复保留旧用户禁令，须全节点统一停机升级。
+
+- Restore release vulnerability scanning when the vendor download redirect is unavailable, using SHA-256-pinned official GitHub assets for the unchanged scanner version. / 扫描工具下载中转不可用时，改用经固定 SHA-256 校验的官方 GitHub 资产，保持扫描版本和安全门禁不变。
+
+## [v3.0.0-beta.26] - 2026-11-04
+
+### 🔧 Improvements / 改进
+
+- Automatically upgrade registered v3 format-1 node directories before startup, retaining verified cold backups and crash-resumable metadata progress; preserve legacy UID bans through snapshot and Raft recovery. Requires a coordinated cold upgrade of all nodes. / 启动前自动迁移已登记的 v3 格式 1 数据，保留校验冷备并支持中断续跑；快照及 Raft 恢复保留旧用户禁令，须全节点统一停机升级。
+
+## [v3.0.0-beta.25] - 2026-11-03
+
+### 🔒 Security / 安全
+
+- Build release binaries and container images with Go 1.26.10, fixing the
+  `crypto/x509` intermediate-certificate verification issue (CVE-2026-111943);
+  the previously pinned Go 1.25 line no longer receives security fixes.
+  Update `golang.org/x/net` to v0.60.0 (HTTP/2 SETTINGS flood, CVE-2026-78669),
+  `github.com/klauspost/compress` to v1.18.7 (CVE-2026-63209) and
+  `github.com/quic-go/quic-go` to v0.59.1 (GO-2026-5676). The embedded
+  Prometheus (`3.14.0-wukongim.3`) now pins `golang.org/x/net` v0.60.0 and the
+  OpenTelemetry OTLP trace exporters v1.45.0 (GO-2026-6505).
+  / 发布二进制与镜像改用 Go 1.26.10 构建，修复 `crypto/x509` 中间证书校验漏洞（CVE-2026-111943），
+  原先固定的 Go 1.25 已停止安全更新；同时升级 `golang.org/x/net` v0.60.0（CVE-2026-78669）、
+  `klauspost/compress` v1.18.7（CVE-2026-63209）与 `quic-go` v0.59.1（GO-2026-5676）；
+  内嵌 Prometheus（`3.14.0-wukongim.3`）固定 `golang.org/x/net` v0.60.0 与 OTLP trace 导出器 v1.45.0（GO-2026-6505）。
+
+### ⬆️ Upgrade Notes / 升级说明
+
+- Building from source now requires Go 1.26 (the repository pins toolchain
+  go1.26.10). Prebuilt binaries, packages and images are unaffected.
+  / 从源码构建需要 Go 1.26（仓库固定 go1.26.10 工具链），预编译二进制、安装包和镜像不受影响。
+
+### 🔧 Improvements / 改进
+
+- Separate session lookup from client admission in optional lifecycle worker
+  traces, so a pool lock wait is not mistaken for transport admission time.
+  / 生命周期压测的可选运行时轨迹区分会话查找与客户端提交，避免将会话池锁等待误归因于传输层。
+
+- Chat-lifecycle benchmarks no longer report a spurious checkpoint failure when an
+  evidence cut finishes just as the next status round begins.
+  / Chat-lifecycle 压测在证据采集刚好于下一轮状态检查开始时完成，不再误报 checkpoint 失败。
+
+- Temporarily suspend the hosted-runner channel-append CI performance check pending
+  a controlled performance environment; retain other checks and prior failure evidence.
+  / 暂停托管 runner 上的 channel-append CI 性能检查，待受控性能环境就绪后恢复；保留其他检查及历史失败证据。
+
+- Reduce memory used by idle and sparsely used Channels by growing their retry
+  receipt caches on demand while preserving the configured command limit.
+  / Channel 重试回执缓存按实际使用增长，减少空闲与稀疏驻留内存，保留原配置的命令上限。
+
+- Preserve bounded storage-cache and memtable byte evidence from existing lifecycle
+  GC observation rounds without adding requests or changing acceptance gates.
+  / 生命周期测试复用已有GC观察轮次保留有界缓存与memtable字节证据，不增加请求或改变验收门槛。
+
+- Include bounded Full Presence recovery step, cause and timing evidence in
+  existing activation failure logs while preserving deadlines and protocol results.
+  / 在现有激活失败日志中保留有界的 Full Presence 恢复步骤、原因及计时证据，期限与协议结果不变。
+
+- Reduce enabled diagnostics memory by indexing retained events through their
+  ring slots instead of storing duplicate complete events.
+  / 启用诊断时，通过环形缓冲区槽位索引事件，消除完整事件副本的额外内存占用。
+
+- Reclaim idle Channel replication authority state after admitted callbacks and
+  follower repairs complete, preventing historical Channels from accumulating
+  in memory while preserving durable recovery.
+  / 通道卸载后，在已接收回调与副本补齐完成时回收复制权限状态，避免历史通道持续占用内存，并保留持久化恢复能力。
+
+- Custom local lifecycle tests can pair hot P95 with full-sync P95 while retaining full-sync P99.9, with separately versioned reports. / 本地生命周期测试可成对使用热消息与完整同步 P95，保留完整同步 P99.9，并以独立版本报告门禁。
+
+- Optional SEND diagnostics now show the longest original permission RPC interval using existing clocks, including when RPC sampling is off; permission policy and sampling stay unchanged. / 可选 SEND 诊断复用现有时钟显示原请求最长权限 RPC 区间，RPC 采样关闭时也可观测，权限策略和采样行为不变。
+
+- Preserve independent P99.9 hot-message tail samples in optional local diagnostics without increasing sample capacity or changing latency gates. / 本地可选诊断在原有采样容量内保留独立 P99.9 热消息尾样本，延迟门禁不变。
+
+- Allow an explicit P95 hot-message latency policy in custom local lifecycle tests, with independent P99.9 protection and correctly labelled reports. / 本地生命周期测试可显式使用热消息 P95 门禁，保留独立 P99.9 保护并准确标注报告。
+
 ### 📚 Documentation / 文档
+
+- Align the private Debug and Presence control interface inventories with source
+  registrations, including the SEND attempt query's mandatory bearer boundary.
+  / 同步私有 Debug 与 Presence 控制接口文档，明确 SEND attempt 查询必须配置 Bearer Token。
+
+- Update Flutter EasySDK tutorials to 1.2.1 and add bilingual streaming examples
+  for independent peers, typed stream settings, live events and backend recovery.
+  / Flutter EasySDK 教程升级到 1.2.1，补充独立连接、流消息设置、实时事件和后端恢复示例。
+
+- Update iOS EasySDK tutorials to 1.2.0 and add bilingual native stream-message
+  examples, including live events, terminal snapshots and backend recovery.
+  / iOS EasySDK 教程升级到 1.2.0，补充实时事件、终态快照和业务后端恢复的原生流消息示例。
+
+- Update Android EasySDK tutorials to 1.1.0 and add bilingual stream-message
+  examples for live events, parent messages and reconnect recovery.
+  / Android EasySDK 教程升级到 1.1.0，补充实时流事件、基础消息和重连恢复的中英文示例。
 
 - Add a prominent online Demo home entry to both project READMEs, alongside
   the local launcher instructions. / 中英文项目 README 明确提供在线 Demo 首页入口，
@@ -20,6 +241,594 @@ move those entries into a version section named for that exact tag.
 ### 🐛 Bug Fixes / 问题修复
 
 - Version the complete embedded Manager bundle so fresh checkouts serve every static and lazy-route asset; keep the real-disk CI gates compiling after the upstream merge. / 完整追踪内嵌管理界面资源，修复干净检出的静态及懒加载资源缺失，并恢复合并后三节点真实磁盘 CI 的测试编译。
+- Wait for durable person-channel discovery before accepting the first ordinary
+  persistent message, fixing successful sends temporarily missing from history
+  and conversation sync. Bind readiness to final append authority across
+  deletion/recreation and retries. Queue and coalesce concurrent cold preparations
+  within fixed limits to absorb ingress bursts. Ready channels reuse existing permission reads.
+  Upgrade cluster nodes together for preparation RPC and append request version 4.
+  / 修复单聊首条持久化消息发送成功后暂时查不到历史和会话的问题；热会话复用权限读取。
+  目录就绪状态绑定到最终追加代际，防止删除重建与重试越代；内部 RPC 需集群节点配套升级。
+  冷会话准备在固定容量内排队和合批，减少并发首发突发时的拒绝与积压。
+
+- Keep the first chat-lifecycle grant on distinct senders when its active person pool is scarce by preferring other eligible group members. / 生命周期压测首批发放在单聊发送者不足时优先选择其它合格群成员，避免重复占用发送者。
+
+- Retain bounded clock evidence when lifecycle grant ticks are rejected, preserving their original timing guards, verdicts, and cleanup. / 生命周期压测拒绝发放 tick 时保留有界时钟证据，原时间校验、判定和清理行为保持不变。
+
+- Retain bounded authority-side source phases for timed-out Presence registration and commit, preserving protocol outcomes and deadlines. / Presence 注册和提交超时时保留有界的权威节点阶段信息，协议结果与期限保持不变。
+
+- Link shared permission-read RPC diagnostics to original SEND attempts using existing samples, without changing permission decisions or RPC sampling. / 共享权限读取可关联到原始 SEND 的既有 RPC 样本，便于定位等待，不改变权限决策或 RPC 采样。
+
+- Extend opt-in SEND attempt diagnostics with bounded shared permission and pre-append timings to locate slow-message preparation. / 可选 SEND 诊断增加有界的共享权限与追加前准备计时，辅助定位慢消息。
+
+- Preserve bounded authority-side failure details for Full Presence registration and commit, improving diagnosis of rejected connections without changing protocol results. / Full Presence 注册和提交失败时保留有界的权威节点诊断信息，便于定位连接拒绝原因，协议结果不变。
+
+- Add bounded local post-workload SEND/RPC evidence export for slow-message diagnosis, preserving workload outcomes and cleanup. / 增加本机负载结束后的有界 SEND/RPC 证据导出，辅助慢消息诊断并保留原负载结果和清理责任。
+
+- Add opt-in bounded samples for successful hot SENDs above configured P99, preserving original timeout evidence and acceptance gates. / 为超过配置 P99 的成功热消息补充可选、有界采样，保留原超时证据和验收门禁。
+
+- Measure configured benchmark hot-message latency limits, including 600ms,
+  exactly instead of rejecting limits between histogram buckets.
+  / 精确统计压测热消息延迟门限，支持 600ms 等位于直方图桶间的配置，避免观测校验提前失败。
+
+- Keep benchmark group members on their group's worker so reducing the online
+  population does not strand sampled group messages before latency measurement;
+  preserve their original product gateway distribution across nodes.
+  / 压测群成员与群所属进程对齐，避免降低在线人数后抽样群消息无法发送、提前中断延迟测试，
+  同时保留群成员原有的跨节点网关分布。
+
+- Attempt bounded initial Presence recovery before opening business entries,
+  reducing contention between first logins and durable token provisioning.
+  Unavailable targets retain the existing fail-closed recovery path and deadlines.
+  / 业务入口开放前执行有界 Presence 初始恢复，减少首次登录与令牌写入竞争；
+  未完成分区仍按原有校验和期限处理。
+
+- Avoid a redundant Controller read-quorum round before fenced Presence claims;
+  successful claims still require their own durable Raft apply receipt.
+  / Presence 代号提交减少一次重复的一致性读等待，成功仍以自身 Raft 持久化回执为准。
+
+- Overlap independent Presence owner Begin checks within the original node-wide
+  control-call bound, retaining owner deadlines and late-provider cleanup.
+  / Presence 各节点恢复确认在原节点总并发上限内重叠执行，保留原有期限与延迟返回的清理责任。
+
+- Bound Presence recovery turns by page, row and byte work so small owner pages
+  can finish without repeated queue waits; original deadlines and credits remain.
+  / Presence 恢复按页数、行数和字节量限制执行量子，减少小页反复排队，
+  保留原有期限与资源额度。
+
+- Batch already-waiting Controller proposals and peer messages separately before
+  durable Ready processing,
+  keeping bounded turns, exact results, and the original durability checks.
+  / Controller 已排队提案与节点间消息分别合批持久化，限制每轮处理量，
+  保留逐请求结果与原持久性校验。
+
+- Keep Controller Raft reads progressing during slow metadata persistence, with
+  publication after durable success and unchanged quorum/applied checks.
+  / Controller Raft 读取不再等待慢元数据写入；仍在持久化成功后发布，保留 quorum 与 apply 校验。
+
+- Keep write readiness stable during unrelated Presence control updates while
+  preserving real route-change and restart fences. / Presence 控制状态更新不再
+  误伤写就绪探测，真实路由变化和重启的保护保持有效。
+
+- Bound lifecycle benchmark full-sync concurrency across login bursts, retain
+  queue wait in sync latency, and explicitly disable Top history in local runs.
+  / 生命周期压测限制登录突发时的全量同步并发，等待时间计入同步延迟，
+  本地测试明确关闭 Top 历史采集。
+
+- Stop retaining hidden Top history when Top is disabled, while keeping resource
+  and storage metrics fresh. / 关闭 Top 时不再保留隐藏历史，资源与存储指标继续更新。
+
+- Reuse bounded transport observation batches to reduce temporary allocations,
+  preserving exact counters and detached latency samples.
+  / 传输观测复用有界事件批次，减少临时分配，保留精确计数和独立延迟样本。
+
+- Retain fixed permission classifications and bounded failed SEND sequences in
+  mixed benchmark warmup evidence without changing acceptance gates.
+  / 混合压测预热证据保留固定权限阶段分类和有界失败发送序号，验收门禁保持不变。
+
+- Reduce lifecycle benchmark connection memory with a single adaptive WKProto
+  read buffer and an 8KiB initial size, preserving large frames and receive backpressure.
+  / 生命周期压测连接改用单个按需扩容的 WKProto 读缓冲，初始为 8KiB，保留大帧和接收背压。
+
+- Give hot lifecycle SEND attempts a separate two-second wait budget, including
+  retries; retain five seconds for cold attempts and the existing latency limits.
+  / 生命周期压测的热消息尝试（含重试）独立等待两秒；冷消息仍为五秒，延迟门禁不变。
+
+- Export exact rolling latency gate evidence in lifecycle report v8, preserving
+  terminal snapshots and existing thresholds; retain sampled storage preparation
+  detail without attributing shared wall time to CPU or physical commit.
+  / 生命周期报告升级为 v8，保留精确滚动延迟门禁及冻结终态，原阈值不变；
+  采样细分存储准备耗时，共享墙钟时长不冒充 CPU 或物理提交耗时。
+
+- Let lifecycle benchmark SDK and control commands progress between bounded
+  work slices, retaining original deadlines and joined shutdown after caller
+  cancellation; optionally retain bounded SDK handoff timings.
+  / 生命周期压测器在有界工作分段之间处理 SDK 与控制命令，保留原截止时间
+  及调用方取消后的完整退出所有权，可选记录有界 SDK 交接等待。
+
+- Isolate Channel replication callbacks from network workers, retaining bounded
+  result ownership and storage dependencies until shutdown has fully joined.
+  / Channel 复制回调与网络工作协程分离；结果仍受容量约束，关闭超时后继续保留
+  清理所有权与存储依赖，直至全部工作退出。
+
+- Add bounded, optional wall timing around benchmark owner fairness yields,
+  keeping dispatch deadlines and acceptance gates unchanged.
+  / 压测可选记录 owner 公平调度让出期间的有界墙钟时长，保留原派发截止时间与验收门禁。
+
+- Keep fresh SEND permission reads valid across unrelated control metadata
+  updates while retaining exact authority and local migration guards.
+  / 控制元数据更新不再误拒绝新鲜的 SEND 权限读取，保留精确权威与本节点迁移校验。
+
+- Fence presence activation to committed authority generations and reconstruct
+  complete Hash Slots through bounded owner pages; expired uncertain routes stay
+  unavailable until verified. / 在线路由激活绑定已提交的权威代际，按有界 owner
+  分页恢复整槽；过期但未核清的路由不会被误判为离线。能力校验支持集群公布地址
+  与本节点监听地址不同的代理及 NAT 部署。
+
+- Isolate slow benchmark-client submission from the lifecycle scheduling owner,
+  retaining per-session order, original dispatch deadlines and retry capacity.
+  / 生命周期压测隔离慢客户端发送准入，保留会话顺序、原始派发截止时间与重试容量。
+
+- Reduce temporary allocations when reading presence route snapshots, including
+  recovery readback and multiple devices, while preserving route order and ownership.
+  / 减少在线路由快照查询（含恢复读回和多设备）的临时分配，保留路由顺序与结果独立性。
+
+- Allow cold Go compilation within the scripts integration check's outer budget,
+  retaining the full test set and its existing test deadlines.
+  / 脚本集成检查的外层预算计入 Go 冷编译开销，保留完整测试集与现有测试截止时间。
+
+- Preserve sampled request timing across background storage commits, separating
+  append lock/preparation and commit admission/queue/collection waits.
+  / 后台存储提交保留原请求采样关联，区分追加锁与准备、提交准入、排队及收集等待。
+
+- Reduce temporary allocation for partially filled worker batches, including
+  local quorum writes, while preserving batching and admission limits.
+  / 减少工作队列未满批次（包括本节点 quorum 写入）的临时内存分配，保持组批及准入上限。
+
+- Reuse WKProto tooling-client transport buffers between messages, clearing
+  completed write requests and releasing temporary large-frame read buffers.
+  / WKProto 工具客户端复用收发缓冲区，清除已完成写请求引用并释放大报文临时读取缓冲区。
+
+- Skip lifecycle worker online-table expiry scans and locking when no session
+  can be due, preserving SEND leases and cleanup admission. / 生命周期压测在
+  无会话可能到期时跳过在线表扫描与加锁，保留发送租约及清理准入规则。
+
+- Add optional Linux process CPU and monotonic bounds for benchmark dispatch
+  misses, exported privately after worker join without changing acceptance gates.
+  / 压测可选记录 Linux 进程 CPU 与单调时钟边界，辅助分析发送派发停顿；
+  worker 回收后私有导出，保持原验收门禁。
+
+- Judge natural cooling from each lifecycle probe's actual request interval,
+  avoiding false early-absence failures from queued ticks; uncertain boundary
+  reads require fresh proof and keep the original deadlines. / 生命周期自然冷却
+  按每批实际探测区间判定，避免排队 tick 导致“提前缺失”误报；跨边界观测
+  须重新取得明确证据，保留原截止时间与门禁。
+
+- Preserve complete terminal benchmark metric responses across bounded files
+  when a valid response exceeds 4 MiB, while retaining collection budgets and
+  evidence-completeness gates. / 压测终态指标响应超过 4 MiB 时按有界文件完整保留，
+  避免合法响应被误判为证据采集失败，保持采集预算和证据完整性门禁。
+
+- Add a default-off runtime trace for lifecycle benchmark workers to inspect
+  dispatch stalls from native checkpoint observations through one asynchronous
+  capture and private, size-limited artifacts. / 生命周期压测 worker 可选在原生观测
+  时采集一次异步运行时轨迹，辅助定位发送
+  调度停顿；默认关闭，诊断文件保持私有并限制大小。
+
+- Add default-off, bounded SEND attempt diagnostics that keep original attempts
+  separate from retries and link retained gateway observations to exact RPCs.
+  / 新增默认关闭的有界 SEND 尝试诊断，区分首次尝试与重试，并关联网关观测和精确 RPC。
+
+- Link sampled storage requests to their actual shared physical commit and
+  distinguish continuous waits, native commit facts and finalization boundaries.
+  / 将采样存储请求关联至实际共享物理提交，区分连续等待、原生提交计时和清理边界。
+
+- Release unrelated Channel locks while a leader append batch waits for busy
+  Channels, and honor cancellation before storage admission. / leader 批量追加
+  等待忙 Channel 时释放无关锁，并在存储准入前响应取消。
+
+- Add opt-in bounded dispatch-deadline diagnostics to the chat-lifecycle load
+  driver, exported after worker shutdown; coordinator and workers require the
+  matching private protocol v15. / 生命周期压测可选保留有界发送截止分段诊断，
+  worker 停止后导出，协调器与 worker 需使用匹配的私有协议 v15。
+
+- Preserve exact SEND-to-RPC diagnostic references and bounded RPC tail samples,
+  so operators can distinguish an observed request from missing lower evidence.
+  / 保留精确的 SEND 到 RPC 诊断引用及有界长尾样本，区分已观测请求与缺失的下层证据。
+
+- Keep chat-lifecycle queue observations off the primary scheduling owner, so
+  slow client gauges cannot pause valid SEND arrivals or later grants.
+  / 生命周期压测的队列观测不再占用主调度 owner，避免慢读取阻塞合法发送和后续 grant。
+
+- Let ready peer exchanges use spare bounded target slots while another
+  exchange delivers callbacks, preserving ordering and existing resource limits.
+  / 复制 RPC 回调处理中允许可执行请求使用剩余目标槽位，保持顺序和原有资源上限。
+
+- Retain bounded SEND append and ordered ACK-publication timings across admitted
+  work, helping operators distinguish commit waits from result-publication waits.
+  / 有界 SEND 诊断保留已接纳追加与有序 ACK 发布的分段计时，便于区分提交等待和结果发布等待。
+
+- Join canceled native-package validation timers and watchdogs so bootstrap
+  diagnostics retain their deadlines and cleanup across timer-start races.
+  / 原生包验收取消时回收计时器及 watchdog，避免启动竞态阻塞诊断与清理。
+
+- Tolerate transient owner RPC delays during presence reconstruction within one
+  bounded read chain, and stop querying after every original call has failed.
+  Complete owner proofs and caller deadlines remain required.
+  / 在线路由恢复在统一读取时限内容忍短时 owner RPC 延迟；全部原始调用失败后停止
+  多余查询，仍要求完整所有者证明并遵守调用方时限。
+
+- Retain bounded per-worker grant failure phases and reasons in chat-lifecycle
+  diagnostics while preserving control deadlines, retries and acceptance verdicts.
+  / 生命周期压测诊断保留各 worker 的 grant 失败阶段与原因，保持控制超时、重试及验收判定不变。
+
+- Release metadata and message backup snapshot views before stream completion,
+  preventing database-close snapshot leaks during offline verification or early
+  stream cancellation. / 元数据及消息备份流结束前释放快照，修复离线校验或提前
+  关闭流后紧接着关闭数据库时的快照泄漏报错。
+
+- Preserve already-known presence proofs during the same recovery request's
+  readback, preventing a healthy lookup from failing when bounded-cache insertion
+  evicts another requested proof. Authority and missing-proof checks remain.
+  / 在线路由恢复读回保留本请求已确认的证明，修复缓存补入挤掉同页证明而误报未就绪；
+  保留权威校验及缺失证明检查。
+
+- Preserve closed CONNECT failure stages and anonymous handshake-to-presence
+  RPC correlation in bounded diagnostics, without changing timeouts or verdicts.
+  / 有界诊断保留 CONNECT 失败阶段及握手到在线路由 RPC 的匿名关联，
+  保持原超时与验收判定不变。
+
+- Distinguish chat-lifecycle offered-load under-delivery branches in bounded
+  worker evidence, retain historical evidence compatibility, and collect legal
+  full snapshots within finite size limits. Load, deadline and verdict rules stay
+  unchanged. / 聊天生命周期压测以有界证据区分负载欠交付路径，兼容历史证据，
+  并在有限大小内保留合法完整快照；负载、时限与判定规则保持不变。
+
+- Decide RPC completion against the original deadline through one request-owned
+  state, preserving timely responses when callers resume late while rejecting
+  truly late replies. Send failures, explicit cancellation and connection-close
+  handling keep their required precedence. / RPC 通过请求自有状态统一裁决完成与原始
+  deadline，保留调用方延后恢复时已及时完成的响应，并拒绝真正迟到的响应；保留
+  发送失败、显式取消和连接关闭的必要优先规则。
+
+- Preserve available presence-provider failure stages on the existing gateway
+  activation rejection log, including direct local authority calls; remote
+  statuses without evidence remain unknown. / 网关原有激活失败日志补充可用的在线恢复
+  provider 阶段，覆盖本节点权威调用；无阶段证据的远端状态继续保持未知。
+
+- Split selected server RPC dispatch evidence into bounded admission, dequeue,
+  executor, worker and cancellation points, retaining unknown late stages and
+  the original execution limits. / 采样服务端 RPC 补充准入、出队、执行器、工作线程和
+  取消处理点位；晚到阶段保持未知，原执行额度与门禁不变。
+
+- Identify declared presence-owner operations in selected RPC diagnostics,
+  including requests canceled while queued, without changing request bytes or
+  execution policy. / 采样 RPC 诊断补充在线所有者操作类型，覆盖排队期间取消的请求，
+  保留原请求字节与执行策略。
+
+- Add closed presence-recovery failure reasons and observed shared-round phase
+  timings to existing authority rejection diagnostics, preserving error mapping,
+  budgets and protocol replies. / 在线恢复拒绝诊断补充固定原因和共享执行阶段耗时，
+  保留原错误映射、预算及协议响应。
+
+- Keep items rejected at Channel append eligibility out of the active batch
+  when several leading items fail, preserving one completion per input.
+  / 修复批次开头连续多条请求失效时被重复纳入活动集的问题，保持每项只完成一次。
+
+- Let an in-flight RECVACK finish within its existing write deadline when a
+  chat-lifecycle benchmark session expires or stops.
+  / 聊天生命周期压测会话到期或停止时，允许已接手的 RECVACK 在原写入时限内完成，保留真实失败判定。
+
+- Preserve a recorded product terminal result during benchmark Stop cleanup
+  instead of also reporting it as an internal generator error.
+  / 压测驱动停止清理时保留已记录的产品终态，避免再次误记为内部生成器错误。
+
+- Read back routes at the same authority fence when concurrent recovery has
+  already supplied proof, preserving failed and proven siblings independently.
+  / 修复并发恢复已补齐路由证明后仍返回旧未就绪错误的竞态，各组独立保留原结果。
+
+- Preserve the monotonic latency-window positions in serialized lifecycle
+  reports so wall-clock rounding cannot invalidate measured evidence.
+  / 长稳报告显式保存单调计时位置，避免 JSON 时间戳舍入导致有效延迟证据被拒绝。
+
+- Reconcile already verified SENDACK completion before benchmark retry
+  registration or terminal decisions can misclassify it, and preserve the requested
+  short Linux smoke timeline when rendering the expanded lifecycle configuration.
+  / 修复 SENDACK 已验证完成但驱动尚未消费通知时的重试误判，并修复新增延迟字段后
+  Linux 短测时间参数未正确派生的问题；真实失败和正确性门禁保留。
+
+- Record fixed presence-activation failure stages, including redacted authority
+  stages for failed remote registration/commit, while preserving protocol reasons
+  and retry decisions. / 在线激活失败补充固定阶段，远端注册/提交失败仅记录脱敏阶段，
+  保留原协议错误码和重试决策。
+
+- Separate chat-lifecycle latency qualification from resource warmup, label local
+  diagnostics and formal-protocol evidence explicitly, and expose confirmed
+  first-attempt deadline misses with their observation coverage. Correctness and
+  numerical latency limits remain unchanged; old reports cannot qualify a new run.
+  / 分离聊天长稳延迟与资源预热窗口，明确本地诊断和正式协议证据范围，补充首试
+  超时下界及观测覆盖；保留正确性和延迟数值门禁，旧报告不能替代新合同验收。
+
+- Expose optional native timing for completed physical message commits alongside
+  coordinator phases; publication/WAL-sync waiting remains explicitly combined.
+  / 消息物理提交补充原生等待统计，明确区分不可用观测，并保留发布与 WAL 同步
+  等待的组合口径。
+
+- Extend sampled Channel-authority RPC timing through writer preparation and the
+  first selected append effect, preserving each caller's observation ownership
+  across shared batches, idempotency deduplication and projected retries. Backend
+  phases distinguish metadata work, runtime admission and Future waiting.
+  / Channel 权威节点 RPC 采样补充 writer 准备、首个 append effect 及后端元数据、
+  运行时准入和 Future 等待分段；去重和重试仍保留每个调用方自己的观测归属。
+
+- Preserve message and metadata read-cache headroom when Pebble retains writable
+  and recycled memtables. Their default combined cache budgets become 512 MiB
+  and 320 MiB per node; this increases potential memory use, not an RSS limit.
+  / 为消息与元数据存储分别计入读缓存和 memtable 额度，避免回收缓冲占满读缓存；
+  默认组合额度分别为每节点 512 MiB、320 MiB，潜在内存占用增加，并非进程内存上限。
+  Storage metrics and Grafana panels also expose cache occupancy, hits/misses
+  and reserved memtable arena bytes. / 存储指标和 Grafana 面板同步展示缓存占用、
+  命中/未命中及 memtable 内存预留。
+
+- Distinguish sampled RPC receive-observer, response-dispatch and caller-resume
+  delays, retaining the server's pre-dispatch interval without moving existing
+  timing boundaries. / RPC 采样区分接收观测、响应分派及调用恢复等待，补充服务端
+  分派前区间，保留原有计时边界。
+
+- Coalesce compatible queued Slot Raft writes into one durable Save while
+  preserving each task's replication acknowledgment, apply order and resource
+  limits. / 合并 Slot Raft 队列中兼容的写入，减少串行落盘轮次，同时保留每份任务的
+  复制确认、应用顺序和资源上限。
+
+- Report sampled same-Slot storage-count pauses separately from Raft worker
+  occupancy and asynchronous Save overlap, preserving cancellation boundaries.
+  / Slot 读取采样单独记录存储额度暂停，与 Raft worker 占用、异步 Save 重叠区分，
+  并按调用取消边界裁剪。
+
+- Return shared Raft workers when a Slot's storage task limit is full, resuming
+  its FIFO when capacity is returned; finish queued proposals when their
+  Slot closes or fails. / Slot 存储任务达到上限时让出共享 Raft worker，额度归还后
+  恢复原队列；关闭或故障时正确结束仍在排队的提案。
+
+- Distinguish sampled Slot owner storage fallback, drain and Save-admission time
+  from ordinary asynchronous Save overlap, with fixed-size per-read observations.
+  / Slot 读取采样区分 owner 存储回退、排空和写盘准入时间，与普通异步 Save 重叠分开记录。
+
+- Avoid transient Slot read-busy errors when a majority has committed newer logs
+  while local asynchronous storage catches up; fresh reads still wait for durable
+  application of their required index. / 多数副本已提交新日志而本节点异步写盘尚未完成时，
+  避免错误拒绝 Slot 读取；读取仍等待所需位置持久应用。
+
+- Process Slot Raft storage through bounded asynchronous lanes to allow safe
+  heartbeat and fresh-read progress during asynchronous writes, while retaining
+  durable acknowledgments, application ordering and shutdown/recovery fences.
+  / Slot Raft 使用有界异步存储队列，让安全的心跳和新鲜读取在异步写盘时继续推进，
+  保留落盘确认、应用顺序及关闭和恢复屏障。
+
+- Retain bounded cumulative Save/Send coverage for sampled Slot read phases
+  and expose the Raft engine's real WAL fsync, write-stall and slow-disk metrics.
+  / Slot 读取采样补充有界的 Save/Send 分阶段累计覆盖，并接入 Raft 存储实际的
+  WAL fsync、写停顿和慢磁盘指标，避免把缺失观测当作零等待。
+
+- Retry a complete acceptance snapshot inventory when a published or reclaimed
+  snapshot disappears during measurement, within the original collection budget.
+  Missing or invalid evidence still fails validation.
+  / 验收采集遇到快照发布或回收导致文件消失时，在原时间预算内重新完整扫描；
+  缺失或无效证据仍拒绝通过。
+
+- Batch already-queued durable sends to the same Channel within bounded execution
+  cohorts, preserving original callback order, caller deadlines and retry order.
+  / 同频道已排队的持久化消息按有界执行批次合并，保留原回调顺序、独立超时和重试顺序。
+
+- Retain waiting permission reads within the existing call and byte budgets
+  when execution slots are occupied, and batch already-waiting callers when a
+  slot becomes available. Fresh reads, cancellation and execution limits remain.
+  / 权限读取执行位占满时，在原调用与字节额度内保留等待请求，执行位释放后合并
+  已等待的调用；保留新鲜读取、取消和执行并发上限。
+
+- Include observed permission-read reservation limits and occupancy in existing
+  SEND busy warnings, preserving their error causes and replies.
+  / SEND 权限读取繁忙日志补充触发的配额及当时占用，保留原错误原因和响应。
+
+- Include observed SEND timeout stages in existing gateway warnings: Channel
+  predecessor and ready-worker waits, routing, and pre-callback delay. Single-item
+  routes also distinguish authority resolution, admission, local completion,
+  remote forwarding and retry waits without changing deadlines or replies.
+  / 网关 SEND 超时日志区分同频道前序、就绪任务、路由及回调前等待；单条路由进一步
+  区分归属解析、准入、本地完成、远端转发和重试等待，保留原超时与响应。
+
+- Schedule presence recovery by prepaid decoded-result ownership while retaining
+  each call's route limit, deadline and authority fences. / 在线路由恢复按结果实际占用的
+  资源调度批次，保留原路由条数、超时和一致性校验，避免少量结果耗尽调用额度。
+
+- Preserve RPC request, connection and dependency ownership when shutdown or
+  startup rollback exceeds its caller budget; a later stop joins the same work.
+  / 停机或启动回滚超时后继续保留 RPC 请求、连接及其依赖，后续停止操作会等待同一批任务完成清理。
+
+- Batch concurrent cold presence recovery through bounded fair admission, retain
+  independent caller route limits, and cancel timed-out read-only presence RPCs.
+  / 在线路由冷恢复通过有界公平调度合并并发读取，保留各请求独立路由上限，
+  并及时取消已超时的只读 presence RPC。
+
+- Add opt-in bounded RPC phase samples to the existing diagnostics interface,
+  correlating caller and receiver queue, handler, Slot read barrier, storage
+  commit and response-write intervals, with bounded presence recovery capacity metrics.
+  / 现有诊断接口新增默认关闭的有界 RPC 分段观测，可关联调用端与接收端的
+  排队、处理、Slot 读屏障、存储提交和响应写回阶段，并提供有界的在线路由恢复容量指标。
+
+- Identify storage-overlap scan failures with fixed diagnostic reasons while
+  preserving scan limits and missing-evidence decisions.
+
+- Keep Top ACK-count publication independent of the shared metrics ingestion
+  lock so storage observations cannot hold up delivery ACK bookkeeping.
+
+- Report gateway actor-ready queues without a fixed item capacity instead of
+  treating their initial slice allocation as a hard limit. Queue depth and
+  admission behavior remain unchanged, avoiding false metrics-parse failures.
+
+- Collect concurrent SEND permission facts for up to 5 ms so paced callers share
+  fresh barriers within the existing cohort, call and byte limits; idle reads
+  of one fact or two distinct facts remain immediate. / 并发发送权限事实最多收集
+  5 毫秒，使分批到达的调用在原有批次、调用和字节上限内共享新鲜读取屏障；
+  空闲时单事实或两个不同事实的读取仍立即执行。
+
+- Identify the queue family and missing-capacity or over-capacity guard when
+  acceptance metrics are rejected, retaining the same strict validation.
+  / 验收指标被拒绝时区分队列类型及容量缺失或超限，保留原有严格校验。
+
+- Give queued Slot proposals and permission-read controls a turn while Raft
+  continues producing Ready work, retaining persistence and fresh-read fences.
+  / Raft 持续产生 Ready 时仍调度已排队的 Slot 提案与权限读取控制，保留持久化及新鲜读取屏障。
+
+- Complete independent person-directory source Slots concurrently within the
+  existing ten-proposal bound, so a slow Slot does not serialize a projection page.
+  / 私聊目录的独立源 Slot 在现有十路提案上限内并行完成，避免慢 Slot 串行阻塞整页投影。
+
+- Allow up to 16 independent cold presence recovery rounds while retaining the
+  128 MiB owned UID byte budget and existing owner-read deadlines.
+  / 在线路由冷恢复允许最多 16 个独立恢复组并行，保持 128 MiB 自有 UID 字节预算及原有 owner 读取时限。
+
+- Keep runtime queue depth, capacity and byte gauges coherent within each
+  metrics scrape when queue observations change concurrently.
+  / 队列状态并发变化时，同次指标采集保持运行时队列深度、容量和字节数一致。
+
+- Identify bounded parser rejection reasons for failed chat-lifecycle metrics
+  sources while preserving report validity and existing failure outcomes.
+  / 聊天生命周期指标采集失败时补充有界的解析拒绝原因，保持报告有效性与原有失败判定不变。
+
+- Identify failed service-source positions and bounded metrics-fetch categories
+  when chat-lifecycle finalization cannot complete, preserving report validity.
+  / 聊天生命周期验收结束时补充指标采集失败的服务来源位置与有界类别，保持报告有效性判定不变。
+
+- Coalesce cold presence recovery by UID and authority identity so unrelated
+  proofs can progress within bounded owner admission. New cold UID bytes are
+  limited to 32 MiB per page; oversized pages remain explicitly not ready.
+  / 在线路由冷恢复按 UID 和权威身份合并，在有界 owner 准入内允许无关证明继续推进；
+  每页新恢复 UID 字节限制为 32 MiB，超限明确返回未就绪。
+
+- Identify metadata-checkpoint rejection stages in chat-lifecycle diagnostics
+  while retaining incomplete-report failures and prior product observations.
+  / 聊天生命周期诊断细分元数据核算拒绝阶段，保留报告不完整失败和此前产品观察。
+
+- Retain bounded chat-lifecycle finalization failure stages and prior product
+  observations without changing report validation or release verdicts.
+  / 聊天生命周期验收结束失败时保留有界的失败阶段和此前产品观察，不改变报告校验或发布结论。
+
+- Distinguish busy SEND acknowledgements in metrics and include exact message
+  identities in existing incomplete online-delivery warnings.
+  / 指标单独标识发送繁忙回执，在线投递未完成告警补充精确消息编号与序号。
+
+- Capture registered Go, process and Channel counters in cloud terminal evidence,
+  so missing metric coverage remains distinguishable from a zero value.
+  / 云端终态诊断按实际导出名称收集 Go、进程和频道计数指标，明确区分缺失覆盖与零值。
+
+- Cancel and join local threshold profile requests even when a signal arrives
+  during request startup, preserving interruption metadata and removing partial
+  files. / 本地阈值性能采样在请求启动期间收到信号时也会完整取消并等待请求结束，
+  保留中断元数据并清理临时文件。
+
+- Retain bounded cloud chat-lifecycle worker failure examples and terminal status,
+  and collect presence/delivery metrics in fixed partitions anchored to the
+  terminal report. Partial collection stays explicit and preserves the original
+  workload verdict. / 云端聊天生命周期验收保留有界的工作节点失败样本与终态状态，
+  按终态报告时间分片收集在线路由和投递指标；采集不完整仍明确记录并保留原始负载结论。
+
+- Wait for protocol readiness in original-v2 migration acceptance after the
+  first imported-history check, and retain connection-failure diagnostics.
+  / 原 v2 迁移验收先核对导入历史，再等待协议就绪后验证原凭证，保留连接失败诊断。
+
+- Preserve pending readiness when a history recovery barrier is locally durable
+  and all missing voters explicitly need replica catch-up; keep ambiguous and
+  conflicting failures closed. / 历史恢复屏障在本地已持久化且缺失副本均明确需要
+  追赶时保留未就绪状态，未知故障和冲突仍严格拒绝。
+
+- Allow a new cloud chat-lifecycle request to lower its budget ceiling while
+  preserving the cleanup reserve through rehearsal, formal execution and remote
+  cost guards. / 新云端聊天生命周期请求可向下调整预算上限，预演、正式运行和远端
+  费用守卫保持同一预算及清理预留，不扩展既有请求的续跑权限。
+
+- Accept systemd's empty `Job=` as no queued job during cloud chat-lifecycle
+  startup, while rejecting missing or malformed state fields consistently on
+  Bash 3 and Bash 5. / 云端聊天生命周期启动兼容 systemd 用空 `Job=` 表示无排队
+  任务，避免误停正常运行的服务；Bash 3/5 均明确拒绝缺失或畸形状态字段。
+
+- Preserve the full prior cloud Quote reserve when explicitly restarting a
+  released pre-clock rehearsal, authenticate its cleanup and producer evidence,
+  and carry that reserve through formal qualification without blocking cleanup.
+  / 显式接续已释放的计时前预演失败时，核验前序身份与清零证据并继承完整报价预留，
+  正式验收继续累计该费用；证明失败不阻碍已有资源清理。
+
+- Verify the exact open tracking Issue before cloud chat-lifecycle procurement,
+  and preserve bounded exit evidence when workload preparation stops before its
+  measurement clock starts. / 云端聊天生命周期验收在采购前检查对应的开放跟踪 Issue，
+  并在负载计时前退出时保留有界的退出证据。
+
+- Complete Analysis close and local cleanup after failures on Bash 5, and join
+  active chat-lifecycle steps after operator signals while preserving the
+  original exit status. / 修复 Bash 5 下失败退出时跳过 Analysis 关闭和本地清理、
+  操作员发出信号后未等待聊天生命周期活动步骤结束的问题，保留原始退出码。
+
+- Raise the local chat-lifecycle shakeout's default SEND budget to 500/s so its
+  2,500-user bootstrap can complete mandatory conversation activity before
+  expiry; retain all latency and correctness thresholds. / 本地聊天生命周期预检
+  默认发送预算提高至 500 条/秒，使 2,500 用户的启动会话活动能在到期前完成；
+  延迟和正确性门槛保持不变。
+- Automatically reduce recent messages per conversation when legacy sync would
+  exceed 10,000 requested messages, while preserving selected conversations and
+  the 32 MiB payload limit. / 旧式会话同步请求超过 10000 条最近消息额度时，自动
+  降低每个会话的消息数，保留选中会话及 32 MiB 载荷限制。
+
+- Stop nested MQTT subscription cleanup when the original caller is canceled,
+  before further contention reads or source sealing; preserve owner fencing
+  and deadlines. / MQTT 订阅清理的嵌套操作及时检查原始调用方取消，停止后续争用
+  读取和源封口，保留 Owner 栅栏与原有期限。
+
+- Return a retryable history-read response while Channel quorum recovery is
+  incomplete after restart, including migrated clusters; preserve local storage
+  errors and reject reads/writes until recovery is proven. / 集群重启后（包括迁移
+  集群），频道 quorum 恢复未完成时，历史读取返回可重试响应；保留本地存储错误，
+  恢复证明完成前不放行读写。
+
+- Separate Channel lifecycle from Leader runtime activity in Manager; idle
+  channels display as inactive, and listing channels no longer wakes cold
+  runtimes. / 管理台分开显示频道生命周期与 Leader 运行时活跃状态，空闲卸载后显示
+  非活跃，查询频道列表不再唤醒冷频道。
+
+- Let chat-lifecycle startup health checks converge within a shared 30-second
+  deadline, and report bounded, redacted probe outcomes. Remove a GNU awk
+  warning from host I/O summaries. / 聊天生命周期压测启动前使用共享的 30 秒期限
+  等待健康检查收敛，记录有界脱敏诊断，并消除主机 I/O 摘要的 GNU awk 警告。
+
+- Export storage commit batch histograms from one consistent snapshot so active
+  metric scrapes preserve qualification baselines. / 存储提交批次直方图使用一致快照导出，
+  避免活跃写入期间采集到跨时刻计数而丢失压测基线。
+
+- Keep compatible queued storage writes in one bounded commit batch after a
+  collection timer expires during a scheduler pause, avoiding unnecessary
+  synchronous commits. / 提交线程调度暂停导致收集计时器到期后，继续有界合并已排队的
+  兼容写入，减少不必要的同步提交。
+
+- Preserve seeded subsecond arrivals in chat-lifecycle benchmarks instead of
+  releasing each second's entire SEND budget together, and show the terminal
+  diagnostic summary directly in Action logs. / 聊天生命周期压测按固定种子保留
+  秒内消息到达时间，避免每秒发送预算集中释放，并在 Action 日志直接显示终态诊断摘要。
+
+- Combine concurrent SEND permission facts before fresh quorum reads, with bounded
+  collection and independent cancellation, to reduce repeated RPC work. / 在新的
+  quorum 读取前有界合并并发 SEND 权限事实，保留独立取消，减少重复 RPC 工作。
+
+- Size bounded fresh-permission read admission for clustered SEND arrivals to
+  reduce queueing before quorum reads. / 调整有界权限读取准入容量，减少集中到达的
+  SEND 在 quorum 读取前的排队等待。
+
+- Limit cold Channel metadata collection to 20 ms so first group SENDs and
+  following messages avoid a fixed 500 ms initialization delay. / 将冷频道元数据
+  收集窗口限制为 20ms，避免群聊首次发送及后续消息固定等待 500ms 初始化。
+
+- Reduce concurrent SEND permission-read overhead by combining queued Slot
+  reads into one fresh quorum confirmation, while preserving cancellation,
+  leadership and durable-apply checks. / 合并同批排队的 Slot 权限读取，减少并发
+  SEND 的重复 quorum 确认开销，保留取消、领导权及持久化应用检查。
 
 - Restore Stream Demo connection recovery after expired test credentials, show
   both-peer connection readiness and readable errors, and bound WebSocket

@@ -60,14 +60,19 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 
 	contextDir := t.TempDir()
 	runWKCLI(t, contextDir, "context", "add", "ops", "--server", "http://"+cluster.MustNode(1).ManagerAddr(), "--select")
+	tokenCtx, cancelToken := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelToken()
+	managerToken, err := suite.DefaultManagerToken(tokenCtx, cluster.MustNode(1).ManagerAddr())
+	require.NoError(t, err, cluster.DumpDiagnostics())
+
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "ls", "--context", "ops"},
+		[]string{"node", "ls", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=joining", "schedulable=false", "health=fresh/alive", "control_rev="},
 		cluster.DumpDiagnostics,
 	)
 
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "activate", "4", "--context", "ops"},
+		[]string{"node", "activate", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=active"},
 		cluster.DumpDiagnostics,
 	)
@@ -76,7 +81,7 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	onboardingOut := eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "onboarding", "start", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "onboarding", "start", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"created":`, `"target_node_id": 4`},
 		cluster.DumpDiagnostics,
 	)
@@ -86,26 +91,26 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 90*time.Second,
-		[]string{"node", "scale-in", "start", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "start", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=leaving"},
 		cluster.DumpDiagnostics,
 	)
 	manager.EventuallyNodeJoinState(t, 4, "leaving", 30*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "scale-in", "drain", "4", "--context", "ops", "--draining=true"},
+		[]string{"node", "scale-in", "drain", "4", "--context", "ops", "--token", managerToken, "--draining=true"},
 		[]string{"draining=true", "gateway_sessions=", "active_online=", "total_online=", "pending_activations=", "unknown="},
 		cluster.DumpDiagnostics,
 	)
 	requireTrafficProgress(t, cluster, traffic, 3, 10*time.Second)
 
 	eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "plan", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "scale-in", "plan", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"node_id": 4`, `"blocked_by_status": false`, `"source_node_id": 4`, `"candidates": [`},
 		cluster.DumpDiagnostics,
 	)
 	advanceOut := eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "advance", "4", "--context", "ops", "--max-slot-moves", "1", "--json"},
+		[]string{"node", "scale-in", "advance", "4", "--context", "ops", "--token", managerToken, "--max-slot-moves", "1", "--json"},
 		[]string{`"node_id": 4`, `"created":`, `"state_revision":`},
 		cluster.DumpDiagnostics,
 	)
@@ -120,14 +125,14 @@ func TestWKCLINodeOperationsLifecycleWithTraffic(t *testing.T) {
 	safe := manager.EventuallyScaleInSafeToRemove(t, 4, 150*time.Second)
 	require.True(t, safe.SafeToRemove, "status=%#v", safe)
 	statusOut := eventuallyWKCLIContains(t, contextDir, 30*time.Second,
-		[]string{"node", "scale-in", "status", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "status", "4", "--context", "ops", "--token", managerToken},
 		[]string{"safe_to_remove=true", "control_rev=", "gateway_sessions=0", "blocked_reasons="},
 		cluster.DumpDiagnostics,
 	)
 	require.Contains(t, statusOut, "health=")
 
 	eventuallyWKCLIContains(t, contextDir, 60*time.Second,
-		[]string{"node", "scale-in", "remove", "4", "--context", "ops"},
+		[]string{"node", "scale-in", "remove", "4", "--context", "ops", "--token", managerToken},
 		[]string{"node=4", "join_state=removed"},
 		cluster.DumpDiagnostics,
 	)
@@ -222,6 +227,8 @@ type trafficWorker struct {
 	done   chan struct{}
 	sent   atomic.Uint64
 	errs   atomic.Uint64
+	// retries counts retryable SENDACKs absorbed by documented client retry.
+	retries atomic.Uint64
 
 	mu      sync.Mutex
 	lastErr error
@@ -232,7 +239,7 @@ func startTrafficWorker(t testing.TB, cluster *suite.StartedCluster, node *suite
 	client, err := suite.NewWKProtoClient()
 	require.NoError(t, err)
 	uid := prefix + "-sender"
-	require.NoError(t, client.Connect(node.GatewayAddr(), uid, uid+"-device"), node.DumpDiagnostics())
+	require.NoError(t, client.ConnectProvisioned(node, uid, uid+"-device"), node.DumpDiagnostics())
 
 	worker := &trafficWorker{client: client, stop: make(chan struct{}), done: make(chan struct{})}
 	channelID := prefix + "-recipient"
@@ -248,23 +255,19 @@ func startTrafficWorker(t testing.TB, cluster *suite.StartedCluster, node *suite
 			case <-ticker.C:
 			}
 			msgNo := fmt.Sprintf("%s-%06d", prefix, seq)
-			if err := client.SendFrame(&frame.SendPacket{
+			// Retryable reasons (for example NodeNotMatch across a planned
+			// Slot move) are retried with the same client_msg_no, per the
+			// product contract; rejections and exhausted retries still fail.
+			_, retries, err := client.SendWithRetry(&frame.SendPacket{
 				ChannelID:   channelID,
 				ChannelType: frame.ChannelTypePerson,
 				ClientSeq:   seq,
 				ClientMsgNo: msgNo,
 				Payload:     []byte(msgNo),
-			}); err != nil {
-				worker.recordErr(err)
-				continue
-			}
-			ack, err := client.ReadSendAck()
+			})
+			worker.retries.Add(uint64(retries))
 			if err != nil {
-				worker.recordErr(err)
-				continue
-			}
-			if ack.ReasonCode != frame.ReasonSuccess {
-				worker.recordErr(fmt.Errorf("sendack reason=%v seq=%d msg_no=%s", ack.ReasonCode, seq, msgNo))
+				worker.recordErr(fmt.Errorf("seq=%d: %w", seq, err))
 				continue
 			}
 			worker.sent.Add(1)
@@ -285,6 +288,7 @@ func stopTrafficWorker(t testing.TB, worker *trafficWorker) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("traffic worker did not stop")
 	}
+	t.Logf("traffic worker sent=%d retries=%d errors=%d", worker.sent.Load(), worker.retries.Load(), worker.errs.Load())
 }
 
 func requireTrafficProgress(t testing.TB, cluster *suite.StartedCluster, worker *trafficWorker, additional uint64, timeout time.Duration) {
@@ -494,13 +498,46 @@ func runWKCLI(t testing.TB, contextDir string, args ...string) string {
 	return result.stdout
 }
 
+// wkcliBinary builds wkcli once per test process. Compiling inside every
+// 30-second command budget timed out on a cold build cache.
+var wkcliBinary = struct {
+	once sync.Once
+	path string
+	err  error
+}{}
+
+func builtWKCLI(t testing.TB) string {
+	t.Helper()
+	wkcliBinary.once.Do(func() {
+		dir, err := os.MkdirTemp("", "wkcli-e2e-")
+		if err != nil {
+			wkcliBinary.err = err
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		path := filepath.Join(dir, "wkcli")
+		build := exec.CommandContext(ctx, "go", "build", "-o", path, "./cmd/wkcli")
+		build.Dir = repoRoot(t)
+		build.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := build.CombinedOutput(); err != nil {
+			wkcliBinary.err = fmt.Errorf("build wkcli: %w\n%s", err, out)
+			return
+		}
+		wkcliBinary.path = path
+	})
+	require.NoError(t, wkcliBinary.err)
+	return wkcliBinary.path
+}
+
 func runWKCLIResult(t testing.TB, contextDir string, args ...string) wkcliResult {
 	t.Helper()
+	binary := builtWKCLI(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	cliArgs := append([]string{"run", "./cmd/wkcli", "--context-dir", contextDir}, args...)
-	cmd := exec.CommandContext(ctx, "go", cliArgs...)
+	cliArgs := append([]string{"--context-dir", contextDir}, args...)
+	cmd := exec.CommandContext(ctx, binary, cliArgs...)
 	cmd.Dir = repoRoot(t)
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	var stdout bytes.Buffer

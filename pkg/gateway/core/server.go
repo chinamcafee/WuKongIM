@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -680,7 +681,7 @@ func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, 
 	}
 
 	runtime := s.asyncRuntime()
-	var queue asyncSendStats
+	var queue *sendExecutor
 	if runtime != nil {
 		queue = runtime.send
 	}
@@ -703,9 +704,15 @@ func (s *Server) dispatchSendFrameAsync(state *sessionState, replyToken string, 
 	state.close(gatewaytypes.CloseReasonAsyncDispatchQueueFull, gatewaytypes.ErrAsyncDispatchQueueFull)
 }
 
-func (s *Server) dispatchFrame(state *sessionState, replyToken string, f frame.Frame) error {
+func (s *Server) dispatchFrame(state *sessionState, replyToken string, f frame.Frame, tokens ...sendtrace.AttemptToken) error {
 	start := time.Now()
-	err := s.dispatcher.frame(state, replyToken, f)
+	var err error
+	if len(tokens) > 0 && tokens[0].Valid() && s.dispatcher.handler != nil {
+		ctx := s.dispatcher.context(state, replyToken, state.closeReason(), sendtrace.WithGatewayAttempt(s.dispatcher.requestContext(state), tokens[0]))
+		err = s.dispatcher.handler.OnFrame(ctx, f)
+	} else {
+		err = s.dispatcher.frame(state, replyToken, f)
+	}
 	s.observeFrameHandled(state, f, time.Since(start), err)
 	return err
 }
@@ -854,7 +861,7 @@ func (s *Server) runAuthTask(task asyncAuthTask) {
 				return
 			}
 			failure = authFailureForActivationError(err)
-			s.logAuthFailure(state, connect, failure, err)
+			s.logAuthFailure(state, connect, failure, err, activationFailureLogFields(err)...)
 			if state.isClosed() {
 				suppressObservation = true
 				return
@@ -890,6 +897,9 @@ func (s *Server) runAuthTask(task asyncAuthTask) {
 		s.rollbackActivatedSession(ctx, activated, connack, session.ErrSessionClosed)
 		suppressObservation = true
 		return
+	}
+	if connack.ReasonCode == frame.ReasonSuccess && sendtrace.GatewayAttemptEnabled() {
+		state.session.SetValue(gatewaytypes.SessionValueConnectFingerprint, frame.HandshakeFingerprint(connect.ClientKey, connect.ClientTimestamp))
 	}
 	openAlreadyDispatched := state.openWasDispatched()
 	if connack.ReasonCode == frame.ReasonSuccess {
@@ -990,7 +1000,21 @@ func authFailureForActivationError(err error) string {
 	return authFailureActivationError
 }
 
-func (s *Server) logAuthFailure(state *sessionState, connect *frame.ConnectPacket, failure string, err error) {
+// activationFailureLogFields bounds optional data from the failed activation
+// error only. An oversized group provides no partial evidence.
+func activationFailureLogFields(err error) []wklog.Field {
+	var metadata gatewaytypes.AuthFailureLogFields
+	if !errors.As(err, &metadata) {
+		return nil
+	}
+	fields := metadata.GatewayAuthFailureLogFields()
+	if len(fields) > 32 {
+		return nil
+	}
+	return fields
+}
+
+func (s *Server) logAuthFailure(state *sessionState, connect *frame.ConnectPacket, failure string, err error, extraFields ...wklog.Field) {
 	if s == nil || s.options.Logger == nil || err == nil {
 		return
 	}
@@ -1005,12 +1029,15 @@ func (s *Server) logAuthFailure(state *sessionState, connect *frame.ConnectPacke
 		)
 	}
 	if connect != nil {
+		if digest := frame.HandshakeFingerprint(connect.ClientKey, connect.ClientTimestamp); digest != [16]byte{} {
+			fields = append(fields, wklog.String("connect_fingerprint", hex.EncodeToString(digest[:])))
+		}
 		fields = append(fields,
 			wklog.String("uid", connect.UID),
 			wklog.String("device_id", connect.DeviceID),
 		)
 	}
-	s.options.Logger.Warn("gateway auth failed", fields...)
+	s.options.Logger.Warn("gateway auth failed", append(fields, extraFields...)...)
 }
 
 func (s *Server) onClose(listener *listenerRuntime, conn transport.Conn, err error) {
@@ -1215,6 +1242,7 @@ func (s *Server) sendBatchItems(batch []asyncDispatchTask) []gatewaytypes.SendBa
 			reason = task.state.closeReason()
 			requestContext = s.dispatcher.requestContext(task.state)
 		}
+		requestContext = sendtrace.WithGatewayAttempt(requestContext, task.attemptToken)
 		items = append(items, gatewaytypes.SendBatchItem{
 			Context:    s.dispatcher.context(task.state, task.replyToken, reason, requestContext),
 			ReplyToken: task.replyToken,
@@ -1222,6 +1250,7 @@ func (s *Server) sendBatchItems(batch []asyncDispatchTask) []gatewaytypes.SendBa
 			Index:      i,
 			EnqueuedAt: task.enqueuedAt,
 			ByteCount:  asyncDispatchTaskByteCount(task),
+			OrderKey:   task.orderKey,
 		})
 	}
 	return items
@@ -1233,6 +1262,9 @@ type asyncDispatchTask struct {
 	frame      frame.Frame
 	packet     *protocol.InboundPacket
 	enqueuedAt time.Time
+	orderKey   gatewaytypes.SendOrderKey
+	// attemptToken belongs to this actual admitted frame only.
+	attemptToken sendtrace.AttemptToken
 }
 
 type asyncSendStats interface {
@@ -1274,6 +1306,7 @@ func recordAsyncDispatchWait(task asyncDispatchTask) time.Duration {
 			ClientMsgNo: send.ClientMsgNo,
 		})
 	}
+	sendtrace.RecordGatewayAttemptPhase(task.attemptToken, sendtrace.AttemptPhase{Stage: sendtrace.StageGatewayAsyncDispatchWait, StartedAt: task.enqueuedAt, Duration: elapsed, Result: sendtrace.ResultOK, Boundary: "enqueue_to_dispatch", EndDerived: true})
 	return elapsed
 }
 
@@ -1771,11 +1804,17 @@ func (s *Server) recordAsyncDispatchWait(task asyncDispatchTask) {
 	})
 }
 
-func (s *Server) observeAsyncSendQueue(queue asyncSendStats) {
+func (s *Server) observeAsyncSendQueue(queue *sendExecutor) {
 	observer := s.asyncSendObserver()
 	if observer == nil || queue == nil {
 		return
 	}
+	// Optional instrumentation must not interrupt admission or its release.
+	defer func() {
+		if v := recover(); v != nil {
+			queue.recordPanic(v, asyncDispatchTask{})
+		}
+	}()
 	observer.OnAsyncSendQueue(queue.queueSnapshot())
 }
 

@@ -1,0 +1,26 @@
+docs-site/FLOW.md: 118 lines exceeds the 100-line target
+internal/access/api/FLOW.md: 150 lines exceeds the 100-line target
+internal/access/gateway/FLOW.md: 101 lines exceeds the 100-line target
+internal/access/mqtt/FLOW.md: 102 lines exceeds the 100-line target
+internal/access/node/FLOW.md: 146 lines exceeds the 100-line target
+internal/app/FLOW.md: 150 lines exceeds the 100-line target
+internal/bench/FLOW.md: 128 lines exceeds the 100-line target
+internal/bench/chatlifecycle/FLOW.md: 150 lines exceeds the 100-line target
+internal/infra/cluster/FLOW.md: 149 lines exceeds the 100-line target
+internal/runtime/channelappend/FLOW.md: 150 lines exceeds the 100-line target
+internal/runtime/mqttsession/FLOW.md: 106 lines exceeds the 100-line target
+internal/usecase/conversation/FLOW.md: 104 lines exceeds the 100-line target
+internal/usecase/message/FLOW.md: 150 lines exceeds the 100-line target
+internal/usecase/mqttsession/FLOW.md: 125 lines exceeds the 100-line target
+internal/usecase/presence/FLOW.md: 150 lines exceeds the 100-line target
+pkg/channel/FLOW.md: 150 lines exceeds the 100-line target
+pkg/channel/reactor/FLOW.md: 103 lines exceeds the 100-line target
+pkg/cluster/FLOW.md: 150 lines exceeds the 100-line target
+pkg/controller/FLOW.md: 149 lines exceeds the 100-line target
+pkg/db/FLOW.md: 119 lines exceeds the 100-line target
+pkg/db/message/FLOW.md: 150 lines exceeds the 100-line target
+pkg/db/meta/FLOW.md: 130 lines exceeds the 100-line target
+pkg/gateway/FLOW.md: 126 lines exceeds the 100-line target
+pkg/slot/FLOW.md: 150 lines exceeds the 100-line target
+test/e2e/suite/FLOW.md: 112 lines exceeds the 100-line target
+flowcheck: 80 FLOW files; 80 compliant; 0 invalid; 25 warnings

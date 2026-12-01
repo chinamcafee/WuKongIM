@@ -186,8 +186,8 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "持久提交同步兼容开关；省略等效于 true，显式值也只能为 true，WuKongIM 不允许关闭持久同步。",
 	},
 	"cluster.commit_coordinator_flush_window": {
-		EN: "Maximum delay for grouping adjacent Channel durable commits; defaults to 500us, and an explicit value must be positive.",
-		ZH: "合并相邻 Channel 持久提交请求的最长等待时间；默认 500us，显式值必须大于 0。",
+		EN: "Maximum time to wait for additional Channel durable commit requests. After expiry, one bounded snapshot of already queued requests may join the same commit, subject to the batch limits. Defaults to 500us; an explicit value must be positive.",
+		ZH: "等待新增 Channel 持久提交请求的最长时间。窗口到期后，可在批量限制内将已排队请求的一次有界快照并入同一提交。默认 500us，显式值必须大于 0。",
 	},
 	"cluster.commit_coordinator_max_requests": {
 		EN: "Maximum logical requests grouped into one physical commit; 0 applies no request-count limit.",
@@ -278,8 +278,8 @@ var schemaHelp = map[string]fieldHelp{
 		ZH: "Manager 管理服务的监听地址；留空则不启动 Manager。",
 	},
 	"manager.auth_on": {
-		EN: "Requires JWT login authentication for Manager routes; disabled when omitted. With false, Manager routes require no JWT, so do not expose an unauthenticated service to untrusted networks.",
-		ZH: "是否要求 Manager 路由使用 JWT 登录认证；省略时关闭。false 时 Manager 路由不要求 JWT，请勿将未认证服务暴露到不可信网络。",
+		EN: "Enables the management API and JWT login. When omitted or false, the Manager browser shows setup instructions and only GET /manager/auth-status is available.",
+		ZH: "启用管理 API 和 JWT 登录。省略或为 false 时，管理后台显示启用指引，仅开放 GET /manager/auth-status。",
 	},
 	"manager.jwt_secret": {
 		EN: "Secret used to sign and verify Manager JWTs; required when Manager is listening with authentication enabled. Redacted in startup snapshots and diagnostics.",
@@ -372,6 +372,11 @@ var schemaHelp = map[string]fieldHelp{
 	"diagnostics.enable": {
 		EN: "Captures bounded node-local diagnostic events; enabled when omitted.",
 		ZH: "是否采集本节点的有界诊断事件；省略时启用。",
+	},
+	"diagnostics.attempt_link_enable": {EN: "Opt in to 65536 fixed anonymous Gateway invocation summaries and two separately bounded indexes per node. Defaults to false and requires diagnostics.enable. The authenticated read-only attempt query retains candidates, not generic uniqueness proof; enabling this adds diagnostic CPU and memory work.", ZH: "显式开启每节点65536条匿名Gateway调用摘要及两套独立有界索引；默认关闭，要求diagnostics.enable。鉴权只读查询仅保留候选，不能证明通用唯一性；开启会增加诊断CPU和内存开销。"},
+	"diagnostics.rpc_sample_every": {
+		EN: "Selects one in N outbound RPCs for bounded request-local timings and accepts negotiated inbound timings while diagnostics.enable is true. Defaults to 0 (disabled); 32 selects one in 32. Range: 0..4294967295. Ordinary metric sampling is unchanged. Enabling timing adds capability negotiation; failure may prevent this RPC from being sent.",
+		ZH: "diagnostics.enable 为 true 时，每 N 次出站 RPC 选择一次有界同请求耗时采样，并接收协商后的入站耗时采样。默认 0（禁用），32 表示每 32 次选一次；范围为 0..4294967295。普通指标采样保持不变；启用会增加能力协商，协商失败可能阻止本次 RPC 发出。",
 	},
 	"diagnostics.buffer_size": {
 		EN: "Maximum diagnostic events retained in memory; 0 uses 50000.",

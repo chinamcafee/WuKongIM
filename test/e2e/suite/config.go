@@ -79,6 +79,7 @@ func RenderClusterConfig(local NodeSpec, nodes []NodeSpec) string {
 	}
 	if local.ManagerAddr != "" {
 		lines = append(lines, configLine{key: "WK_MANAGER_LISTEN_ADDR", value: local.ManagerAddr})
+		lines = append(lines, defaultManagerAuthConfigLines(local.ConfigOverrides)...)
 	}
 	if len(nodes) > 1 {
 		lines = append(lines,
@@ -130,6 +131,7 @@ func RenderSeedJoinNodeConfig(local NodeSpec, cfg SeedJoinNodeConfig) string {
 	}
 	if local.ManagerAddr != "" {
 		lines = append(lines, configLine{key: "WK_MANAGER_LISTEN_ADDR", value: local.ManagerAddr})
+		lines = append(lines, defaultManagerAuthConfigLines(local.ConfigOverrides)...)
 	}
 	if local.LogDir != "" {
 		lines = append(lines, configLine{key: "WK_LOG_DIR", value: local.LogDir})

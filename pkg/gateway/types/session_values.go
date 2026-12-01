@@ -3,6 +3,8 @@ package types
 const (
 	// SessionValuePeerAddr is the physical transport peer (host:port), retained for
 	// diagnostics independently of the effective client address in RemoteAddr.
+	// SessionValueConnectFingerprint retains only an opt-in actual CONNECT digest.
+	SessionValueConnectFingerprint  = "gateway.connect_fingerprint"
 	SessionValuePeerAddr            = "gateway.peer_addr"
 	SessionValueUID                 = "gateway.uid"
 	SessionValueDeviceID            = "gateway.device_id"

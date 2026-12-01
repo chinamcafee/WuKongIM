@@ -38,16 +38,16 @@ Message, presence, Channel, and Controller business policy stays outside gateway
    source addresses are immutable before callbacks; `gateway.peer_addr` retains physical peers.
 2. WKProto and JSON-RPC CONNECT authenticate and activate off the transport
    loop, write a protocol-correlated CONNACK, then open the callback gate;
-   authenticated SEND uses bounded session-sharded batching; other frames dispatch
+   authenticated SEND uses bounded sharded batching; other frames dispatch
    synchronously. Protocol-aware Session writes serialize output. WSMux delegates
    CONNECT requirements to its selected nested protocol.
    The terminal sealer shares that write lock, closes ordinary outbound admission,
    and enqueues its unique marker ACK before later inbound frames reach the handler.
    Independent packet adapters reuse the auth pool and ordered SEND mailbox,
-   including control packets, with a shared queued/executing byte budget. When WK
-   deferred SEND is enabled, the same shard worker separates packets from WK
-   preparation and joins packet callbacks before releasing bytes/admission. Their
-   accepted activation transfers cleanup to open/close callbacks only after the
+   including control packets, with a shared queued/executing byte budget. Packet
+   callbacks keep their shard FIFO and release their byte credits after return.
+   Single-record WK preparation uses independent Channel lanes in the shared worker group.
+   An accepted packet activation transfers cleanup to open/close callbacks only after the
    reply is enqueued; earlier failure invokes the returned rollback once.
    Optional CheckReply revalidates accepted activation immediately before enqueue;
    rejection or panic skips the reply and rolls back without opening the session.
@@ -64,22 +64,31 @@ Message, presence, Channel, and Controller business policy stays outside gateway
 - During auth pending, any additional frame is a protocol violation. CONNECT
   must be the sole first decoded frame, and successful activation is rolled back
   if CONNACK cannot be written before close.
+- Only failed activation may supply optional data-only `AuthFailureLogFields`.
+  Core appends at most 32 fields to the original auth-failure log and omits an
+  oversized group whole. Authenticator failures do not query this capability;
+  business evidence stays in the entry adapter, without an `internal` import.
+  Existing failed-auth logs may add a fixed anonymous handshake digest; activation
+  evidence may link the owner's route digest without retaining public keys.
 - `OnSessionOpen` happens at most once and before `OnFrame` or `OnPacket`; `OnSessionClose`
   and relevant errors happen only after an in-progress open callback returns.
 - Inbound bytes, outbound bytes, auth queue, SEND backlog, per-shard mailboxes,
-  batch records/bytes/wait, idle work, actor work, and shutdown waits are
-  bounded. Each SEND shard admits at least one record batch, unless the global
-  queue is smaller. Increasing workers cannot reduce that burst capacity.
+  batch records/bytes/wait, idle work, and shutdown waits are bounded.
+  Actor ready lists retain at most one pending entry per connection; their
+  initial slice allocation is not a fixed item-admission limit. They publish
+  item capacity zero, preserving depth without inventing a utilization bound.
+  Each SEND shard admits at least one record batch, unless the global queue is smaller. Increasing workers cannot reduce that burst capacity.
   Saturation closes only the affected session with a typed reason.
 - `DrainSends` is a one-shot SEND-admission fence that waits for accepted
   mailbox work without canceling or resetting it when a caller times out.
   It does not prove append, delivery, transport flush, or client receipt.
 - Async SEND owns retained payload bytes unless the protocol explicitly proves
-  decoded-frame ownership. Result order within a session is preserved.
+  decoded-frame ownership. Deferred handlers can supply a Channel key to order
+  preparation and results by Channel within a session. In single-record mode, independent keys on the same admission shard run on a shared fixed worker group. Empty keys and independent protocol packets retain shard FIFO.
 - Optional deferred batch handlers join preparation, then core retains the
   original global/shard reservations through handler completion and ordered
   publication across batches. Completion errors join before drain can finish.
-  Session chains keep only admitted records and never hold a shard mutex while
+  Publication chains keep only admitted records and never hold a shard mutex while
   writing. Existing joined handlers retain their dispatch behavior.
 - Only inbound activity refreshes idle deadlines. Drain preserves existing sessions.
   MQTT refreshes only on complete packets, negotiates 1.5 times Keep Alive, and
@@ -97,9 +106,15 @@ Message, presence, Channel, and Controller business policy stays outside gateway
 - Physical isolation uses optional CloseTransportAndWait, fencing new I/O and
   joining gnet CloseWithCallback; OnClose/enqueue are not completion proof.
   Cancellation bounds waiting; one receipt persists independently of cleanup.
-- Observations remain low-cardinality and never add per-connection identities.
+- Metrics remain low-cardinality and never add per-connection identities.
   Pressure snapshots carry monotonic revisions so delayed callbacks cannot
   overwrite terminal zero or resurrect a cleared connection source.
+  Optional SEND tracing measures a ready result's wait for its session publication
+  attempt, including owner scheduling but excluding the write callback. It is not
+  socket completion or client receipt; missing or unretained samples stay unknown.
+
+
+- Independently enabled attempt diagnostics retain one anonymous epoch/ordinal per admitted WK SEND frame. Per-item Context values preserve that invocation through batching and publication; a rejected mailbox reservation is discarded. Actual CONNECT tuple digests are retained only under this opt-in. Existing enqueue/dispatch/result-ready clocks are reused, with no extra queue, worker or I/O. Reused tuples/packets and missing coverage do not prove generic uniqueness.
 
 ## Read First
 

@@ -725,3 +725,149 @@ GOWORK=off go test -tags=e2e ./test/e2e/bench/wkbench_smoke -count=1
 ```
 
 Keep `cmd/wkcli/internal/benchmark` as a thin CLI over `internal/bench`. Do not import WuKongIM server internals into wkbench; use `internal/bench/target` and WKProto clients as black-box boundaries.
+
+### Private driver diagnostic opt-in
+
+For local diagnosis only, `WK_CHAT_LIFECYCLE_DRIVER_DIAGNOSTICS=1` (or `true`)
+enables the first 16 fresh-dispatch deadline timing prefixes per worker
+generation. The default is disabled (`0`, `false`, or unset); other values
+fail before worker start. Additional enabled clock reads can perturb timing.
+The terminal `driver-diagnostics.json` sidecar contains only bounded numeric
+phase evidence and closed operation names. It does not change workload TOML,
+10,000 online / 2,000 SEND/s / 256 slots, deadlines, native evidence or gates.
+Absent diagnostics provide no cause attribution. Worker protocol v16 is
+required on both coordinator and workers.
+
+The optional `yield_wall` child freezes only completed calls to the existing
+owner fairness `Gosched` before that same dispatch miss: `count`, independent
+monotonic `wall_nanos`, and `clock_valid`. Missing data is unknown; invalid
+clock readings retain the count with unknown wall, not measured zero. These
+two additional reads per yield occur only with driver diagnostics enabled and
+while its original retention remains open. They do not enable tracing or CPU
+profiling, change the fairness quantum or use the business clock. The interval
+overlaps the original `residual`; do not add them, subtract across clock domains,
+or interpret yield wall as Runnable time or actor CPU. Records and final copies
+remain bounded and independent. Use the same source on coordinator and workers:
+the reader accepts legacy absent diagnostic fields, while older worker peers
+are rejected at preflight. Enabling diagnostics leaves native counters unchanged;
+malformed optional diagnostic children are discarded independently.
+
+Protocol v16 also retains exact configured hot-SENDACK threshold counts beside
+the unchanged sixteen-bucket histogram. A 600ms P99 limit therefore uses real
+ACK durations, with the same 1s P99.9 and independent 2s first-attempt wait.
+Missing or inconsistent exact counts cannot qualify an in-between limit;
+historical 400ms evidence retains its original exact histogram boundary.
+
+For the separate bounded attempt diagnostic, set `WK_CHAT_LIFECYCLE_ATTEMPT_LINK_DIAGNOSTICS=1` (or `true`) on each worker process and opt the product into `diagnostics.attempt_link_enable`. Empty/`0`/`false` disables this private worker option; other values fail configuration. The driver option does not enable it. The existing live cuts and final cut may export `attempt-link-diagnostics.json` (at most64KiB) with the first16 confirmed-late original attempt keys per worker generation. This optional evidence preserves native reportv7, Evidencev3, counters, retry/deadline behavior and all original gates. Missing/reused connection identity, multiple Gateway invocations or expired samples remain unknown; a normal WriteFrame callback is not flush or client receipt. Diagnostic CPU/memory/control-response overhead remains a confound.
+
+### Private Linux driver CPU bounds
+
+Set `WK_CHAT_LIFECYCLE_DRIVER_CPU_DIAGNOSTICS=1` (or `true`) together with
+`WK_CHAT_LIFECYCLE_DRIVER_DIAGNOSTICS=1` on a Linux worker. Unset, `0` and
+`false` disable it; other values, a missing driver opt-in, or an unsupported
+platform fail startup. Default-off mode performs no CPU-clock reads.
+
+Each admitted owner turn samples Linux MONOTONIC / PROCESS_CPUTIME_ID /
+MONOTONIC once at entry and once at its first original code37/38 dispatch miss.
+At most16 failed turns are retained per generation; saturation stops clock
+sampling. Repeated misses in one turn do not consume additional slots. This
+observation adds syscalls and can perturb timing, so it is diagnostic evidence.
+
+The CPU delta includes every thread, other goroutines and GC. It bounds actor
+CPU in the enclosed work interval; it is not actor-only CPU. A small delta
+does not distinguish a lock wait from OS/VM descheduling. Parallel threads may
+produce process CPU greater than elapsed wall time. Owner-entry sampling starts
+after caller admission and session expiry; it cannot attribute CPU to those
+earlier wall intervals. Failed reads, negative or
+regressing clocks, and clock brackets wider than1ms retain `unknown` plus
+their original numeric bounds. The1ms diagnostic-quality bound does not
+change any workload deadline or acceptance threshold.
+
+An existing absolute, non-symlink `--work-dir` is required. The worker creates
+a new private `driver-cpu` directory. After Engine join, a nonblocking channel
+offers one detached report to the process exporter. Its first report contains
+hashed run/assignment fences, worker/generation and bounded numeric records;
+`diagnostics.partial` becomes `diagnostics.json` only after a complete write
+and close. Output is at most64KiB and private. Existing output is never reused.
+Stop, Snapshot and process exit never join diagnostic IO. Missing or partial
+output remains unknown. This sidecar does not enter protocol15, native
+Report v7, Evidence v3, counters, deadlines, retry rules or gates.
+
+### Private worker runtime trace
+
+For a separate local runtime diagnostic, set
+`WK_CHAT_LIFECYCLE_RUNTIME_TRACE=1` (or `true`) on each chat-lifecycle worker.
+Empty/`0`/`false` disables it; every other value fails before worker Serve.
+The driver and attempt options do not enable it. Enabled mode requires an
+existing absolute `--work-dir` and creates a new private `runtime-trace`
+directory; existing diagnostic output or a symlink used as the work directory
+is rejected. Trusted ancestor aliases such as macOS `/tmp` remain usable.
+
+The first authenticated, current, valid Snapshot GET or Checkpoint POST with
+harness failures asks one process-owned exporter to retain its recent Go
+runtime trace. The coordinator uses Checkpoint POSTs for periodic and terminal
+evidence. This also covers tick/Advance failures and cached final Snapshot GETs. The notification
+runs outside the lifecycle lock and never exports synchronously. Repeated
+snapshots cannot start another export. Snapshot, ordinary Stop, UnexpectedExit
+and process termination retain their original bounds and never wait for this
+diagnostic owner. An interrupted or blocked export may remain pending or
+partial, with unknown coverage.
+
+`trace.partial` becomes `trace.out` only after a successful export and recorder
+shutdown. Trace output is capped at 16 MiB; bounded status receipts consume at
+most 4 KiB. The recorder's 8 MiB `MaxBytes` and ten-second `MinAge` are soft
+retention settings, not hard memory or coverage guarantees. Keep these files
+private: runtime traces contain stacks and source paths. They do not enter
+worker protocol15, reportv7, Evidencev3, native counters or gates.
+
+Decode a completed stream with Go 1.25 `go tool trace -d=parsed trace.out`.
+The two static expiry regions retain an existing anonymous driver turn when
+available. Their durations and Go Running intervals are wall time and may
+include OS/VM descheduling; they are not pure CPU measurements. No CPU
+profiler is started. Parked synchronization stacks, runnable waits and GC
+overlap can guide diagnosis, while missing or evicted events remain unknown.
+Recording and export add diagnostic overhead, so a new capture cannot by
+itself establish the cause of an earlier run.
+
+Successful hot SENDs above configuredP99 (or explicit localP95) and before the original first-attempt
+deadline can be sampled with the existing private attempt-link opt-in. The
+unchanged first16 confirmed-late records are separate from the latest16
+original slow-success anchors, which borrow opaque exact-attempt keys and the
+original SDK observation clock. Retries, duplicates, cold SENDs and unknown
+clocks cannot create these anchors. Generation reset clears both sets. The
+64KiB optional artifact uses schema v2; live peers require worker protocol18.
+Malformed new child evidence stays absent without erasing the original late
+prefix or changing native evidence or gates. Anchors alone are not a causal
+diagnosis.
+
+For a separately identified local diagnostic run, an owning launcher may invoke
+`scripts/chat-lifecycle/capture-local-send-observations.py` after joining the
+coordinator and before tearing down the three product nodes. Supply the exact
+report directory, run ID, exited coordinator PID, original exit-status file,
+three literal loopback API ports and a fresh output path. Pass the existing
+configured bench bearer only through `WK_LOCAL_SEND_OBSERVATION_TOKEN`.
+The exporter verifies final native fences and takes at most48 latest slow-hot
+anchors from the terminal five-minute window. It queries only the existing
+anonymous-attempt endpoint, then at most16 derived SID21 RPC identities on the
+three nodes. Requests never redirect or retry; capture has an eight-second,
+18-request and4MiB artifact bound. Export errors leave the original workload
+exit/cleanup with its owner. The output is private0600, created atomically and
+never overwritten. Unsupported, expired, ambiguous or missing evidence remains
+explicit; one candidate is never called unique. Do not invoke this exporter
+during load. Enabled diagnostics add overhead, so this run cannot replace an
+ordinary performance acceptance run.
+
+### Custom local hot P95 policy
+
+Only a local shakeout soak may replace `thresholds.latency.hot_sendack.p99`
+with `p95: 600ms`; do not configure both. Keep `p999: 1s` and the independently
+configured `hot_attempt_timeout: 2s`. Exactly5% strictly above600ms is allowed;
+more than5% breaches the primary gate. P99.9 still fails when more than0.1%
+exceeds1s. Cold/sync policies, five-minute persistence and ten-minute positive
+qualification remain unchanged. This changes the acceptance policy, not product
+performance.
+
+P95 emits local reportv9/thresholdv3 and explicitly P95-named gatev2 evidence.
+Existing P99 runs keep reportv8/thresholdv2/gatev1, and old artifacts are never
+reheadered or reclassified. Local v9 evidence cannot qualify formal or capacity
+continuation. Use matched worker-protocol18 binaries for the new scalar schema.

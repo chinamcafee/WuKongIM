@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestChatLifecycleShakeoutDisablesTopHistoryButKeepsMetrics(t *testing.T) {
+	script := readFile(t, filepath.Join(repoRoot(t), "scripts", "run-wukongim-three-node-chat-lifecycle-shakeout.sh"))
+	_, body, ok := strings.Cut(script, "start_service() {")
+	if !ok {
+		t.Fatal("service launch function missing")
+	}
+	body, _, ok = strings.Cut(body, "\nstart_worker() {")
+	if !ok {
+		t.Fatal("service launch boundary missing")
+	}
+	// Explicit env assignments on the service command override both inherited
+	// settings and the shared node TOML's normal operator-facing Top default.
+	for _, assignment := range []string{"WK_TOP_API_ENABLE=false \\\n", "WK_METRICS_ENABLE=true \\\n"} {
+		if !strings.Contains(body, assignment) {
+			t.Fatalf("performance service command missing explicit %q", assignment)
+		}
+	}
+}
+
 func TestChatLifecycleShakeoutScriptStaticContract(t *testing.T) {
 	root := repoRoot(t)
 	scriptPath := filepath.Join(root, "scripts", "run-wukongim-three-node-chat-lifecycle-shakeout.sh")
@@ -404,6 +423,8 @@ func TestChatLifecycleLocalBaselineStaircaseContract(t *testing.T) {
 	}
 }
 
+// Failure cases: valid or unavailable inputs may emit parser diagnostics, lose
+// label values, fabricate zero measurements, or hide an invalid schema version.
 func TestHostIOSummaryPreservesAvailabilityInsteadOfFabricatingZero(t *testing.T) {
 	root := repoRoot(t)
 	directory := t.TempDir()
@@ -431,30 +452,89 @@ wkbench_host_block_io_available{field="read_write_split",physical_device="unavai
 	if err := os.WriteFile(unavailable, []byte(unavailableBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command("awk", "-v", "tag=rate-100", "-v", "host=service-host", "-f",
-		filepath.Join(root, "scripts", "host-io-summary.awk"), available)
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("available summary failed: %v\n%s", err, output)
-	}
-	if !strings.Contains(string(output), "rate-100\tservice-host\tcomplete\tdisk0\t1\t208.000000\t1\t1593835.520000\t0\tunavailable\t0\tunavailable\t0") {
-		t.Fatalf("available summary = %q", output)
-	}
-	command = exec.Command("awk", "-v", "tag=rate-100", "-v", "host=other-host", "-f",
-		filepath.Join(root, "scripts", "host-io-summary.awk"), unavailable)
-	output, err = command.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "rate-100\tother-host\tunavailable\tunavailable\t0\tunavailable") {
-		t.Fatalf("unavailable summary = %q/%v", output, err)
-	}
-
 	invalidVersion := filepath.Join(directory, "invalid-version.prom")
 	if err := os.WriteFile(invalidVersion, []byte(strings.Replace(availableBody, `version="v1"`, `version="v2"`, 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command = exec.Command("awk", "-v", "tag=rate-100", "-v", "host=service-host", "-f",
-		filepath.Join(root, "scripts", "host-io-summary.awk"), invalidVersion)
-	output, err = command.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "rate-100\tservice-host\tmissing\tdisk0") {
-		t.Fatalf("invalid-version summary = %q/%v", output, err)
+	for _, interpreter := range []string{"awk", "gawk"} {
+		t.Run(interpreter, func(t *testing.T) {
+			if _, err := exec.LookPath(interpreter); err != nil {
+				if interpreter == "gawk" {
+					t.Skip("GNU awk is not installed")
+				}
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name, host, input, want string
+			}{
+				{"available", "service-host", available, "rate-100\tservice-host\tcomplete\tdisk0\t1\t208.000000\t1\t1593835.520000\t0\tunavailable\t0\tunavailable\t0\n"},
+				{"unavailable", "other-host", unavailable, "rate-100\tother-host\tunavailable\tunavailable\t0\tunavailable\t0\tunavailable\t0\tunavailable\t0\tunavailable\t0\n"},
+				{"invalid-version", "service-host", invalidVersion, "rate-100\tservice-host\tmissing\tdisk0\t1\t208.000000\t1\t1593835.520000\t0\tunavailable\t0\tunavailable\t0\n"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					command := exec.Command(interpreter, "-v", "tag=rate-100", "-v", "host="+tc.host, "-f",
+						filepath.Join(root, "scripts", "host-io-summary.awk"), tc.input)
+					var diagnostics strings.Builder
+					command.Stderr = &diagnostics
+					output, err := command.Output()
+					if err != nil || diagnostics.Len() != 0 {
+						t.Fatalf("summary failed: %v\nstderr: %s\nstdout: %s", err, diagnostics.String(), output)
+					}
+					if string(output) != tc.want {
+						t.Fatalf("summary = %q, want %q", output, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// The helper must render the same affordable bootstrap budget as the YAML;
+// this no-background dry run also checks that the documented default is real.
+func TestChatLifecycleShakeoutDefaultSendBudget(t *testing.T) {
+	root := repoRoot(t)
+	cmd := exec.Command("bash", "scripts/run-wukongim-three-node-chat-lifecycle-shakeout.sh", "--dry-run", "--run-dir", filepath.Join(t.TempDir(), "run"))
+	cmd.Dir = root
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dry run: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "offered_send_rate_per_second=500") {
+		t.Fatalf("default budget is not 500 SEND/s: %s", output)
+	}
+}
+
+// A live worker cut can be observed just before a measurement boundary in the
+// same second. Rounding that boundary down excludes the cut from the frozen
+// timeline and falsely reports inconsistent profile evidence. Preserve fractions
+// across low/middle/high microseconds and keep the existing TSV shape.
+func TestChatLifecycleTimelineBoundaryPreservesFractionalSecond(t *testing.T) {
+	script := readFile(t, filepath.Join(repoRoot(t), "scripts", "run-wukongim-three-node-chat-lifecycle-shakeout.sh"))
+	for _, tc := range []struct{ name, stamp, want string }{
+		{"low", "1794384698.000001", "2026-11-11T08:11:38.000001Z"},
+		{"captured-stop", "1794384698.831163", "2026-11-11T08:11:38.831163Z"},
+		{"high", "1794384698.999999", "2026-11-11T08:11:38.999999Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			harness := `set -euo pipefail
+date() { printf '2026-11-11T08:11:38Z\n'; }
+jq() {
+  local count=$# filter="${!#}"
+  command jq "${@:1:count-1}" "def now: (env.WK_TEST_TIMESTAMP | tonumber); $filter"
+}
+` + extractDefaultBashFunction(t, script, "timeline_observed_at") + "\n" + extractDefaultBashFunction(t, script, "record_timeline_boundary") + `
+record_timeline_boundary measurement_end
+`
+			cmd := exec.Command("bash", "-c", harness)
+			cmd.Env = append(os.Environ(), "EVIDENCE_DIR="+dir, "WK_TEST_TIMESTAMP="+tc.stamp)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("boundary transform: %v\n%s", err, out)
+			}
+			got := readFile(t, filepath.Join(dir, "timeline.tsv"))
+			if want := tc.want + "\tmeasurement_end\tboundary\tcomplete\n"; got != want {
+				t.Fatalf("boundary = %q, want %q", got, want)
+			}
+		})
 	}
 }

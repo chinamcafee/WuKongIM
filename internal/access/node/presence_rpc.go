@@ -8,6 +8,7 @@ import (
 
 	backupcontract "github.com/WuKongIM/WuKongIM/internal/contracts/backup"
 	"github.com/WuKongIM/WuKongIM/internal/observability/diagnostics"
+	"github.com/WuKongIM/WuKongIM/internal/observability/presencelog"
 	runtimedelivery "github.com/WuKongIM/WuKongIM/internal/runtime/delivery"
 	authoritypresence "github.com/WuKongIM/WuKongIM/internal/runtime/presence"
 	managementusecase "github.com/WuKongIM/WuKongIM/internal/usecase/management"
@@ -42,6 +43,7 @@ const (
 	presenceOpReadOwnerRoutesByTargets = "read_owner_routes_by_targets"
 	presenceOpAdvanceCredentialFence   = "advance_credential_fence"
 	presenceOpAckCredentialAction      = "ack_credential_action"
+	presenceOpReadOwnerRouteCalls      = "read_owner_route_calls"
 )
 
 // PresenceAuthorityRPCServiceID is the cluster RPC service for UID route authority calls.
@@ -251,6 +253,10 @@ type ScheduledBackupStoreResolver interface {
 
 // Options configures the internal node RPC adapter.
 type Options struct {
+	// GenerationAuthority handles only the explicit complete-slot protocol.
+	GenerationAuthority PresenceGenerationAuthority
+	// GenerationOwner owns validated owner barriers and bounded page projection.
+	GenerationOwner PresenceGenerationOwner
 	// Authority handles UID route authority requests after payload decoding.
 	Authority PresenceAuthority
 	// Owner handles owner-local session conflict actions after payload decoding.
@@ -269,6 +275,8 @@ type Options struct {
 	ManagerSlotRaft ManagerSlotRaftOperator
 	// ManagerChannels handles node-local manager channel list requests.
 	ManagerChannels ManagerChannelReader
+	// ManagerChannelObservations reads runtime residency without activation.
+	ManagerChannelObservations managementusecase.LocalChannelObserver
 	// ManagerMessageRetention handles manager message retention requests on the channel leader.
 	ManagerMessageRetention ManagerMessageRetentionOperator
 	// ManagerLatestMessages handles node-local latest-message index reads.
@@ -315,6 +323,10 @@ type Options struct {
 
 // Adapter decodes node RPC payloads and forwards them to local authority ports.
 type Adapter struct {
+	generationAuthority PresenceGenerationAuthority
+	generationOwner     PresenceGenerationOwner
+	// generationBudget bounds server-side decoded page/UID response ownership.
+	generationBudget *presence.RecoveryResultBudget
 	// authority owns business decisions; Adapter only performs RPC adaptation.
 	authority PresenceAuthority
 	// owner mutates only owner-local real session state.
@@ -333,6 +345,8 @@ type Adapter struct {
 	managerSlotRaft ManagerSlotRaftOperator
 	// managerChannels reads node-local channel metadata for manager pages.
 	managerChannels ManagerChannelReader
+	// managerChannelObservations observes exact local leader residency.
+	managerChannelObservations managementusecase.LocalChannelObserver
 	// managerMessageRetention advances message retention boundaries on the channel leader.
 	managerMessageRetention ManagerMessageRetentionOperator
 	// managerLatestMessages reads the node-local latest-message index.
@@ -383,41 +397,48 @@ func New(opts Options) *Adapter {
 		opts.Logger = wklog.NewNop()
 	}
 	return &Adapter{
-		authority:                opts.Authority,
-		owner:                    opts.Owner,
-		ownerRoutes:              opts.OwnerRoutes,
-		delivery:                 opts.Delivery,
-		managerConnections:       opts.ManagerConnections,
-		managerLogs:              opts.ManagerLogs,
-		managerControllerRaft:    opts.ManagerControllerRaft,
-		managerSlotRaft:          opts.ManagerSlotRaft,
-		managerChannels:          opts.ManagerChannels,
-		managerMessageRetention:  opts.ManagerMessageRetention,
-		managerLatestMessages:    opts.ManagerLatestMessages,
-		managerDBInspect:         opts.ManagerDBInspect,
-		managerAppLogs:           opts.ManagerAppLogs,
-		managerNodeConfig:        opts.ManagerNodeConfig,
-		managerDiagnostics:       opts.ManagerDiagnostics,
-		managerTaskAudit:         opts.ManagerTaskAudit,
-		managerGoroutines:        opts.ManagerGoroutines,
-		managerPlugins:           opts.ManagerPlugins,
-		nodeLifecycle:            opts.NodeLifecycle,
-		nodeReadiness:            opts.NodeReadiness,
-		controllerVoterReadiness: opts.ControllerVoterReadiness,
-		controllerVoterPreparer:  opts.ControllerVoterPreparer,
-		nodeLifecycleClusterID:   opts.NodeLifecycleClusterID,
-		nodeLifecycleJoinToken:   opts.NodeLifecycleJoinToken,
-		pluginHTTPRoutes:         opts.PluginHTTPRoutes,
-		scheduledBackup:          opts.ScheduledBackup,
-		scheduledBackupProbe:     opts.ScheduledBackupProbe,
-		scheduledRestore:         opts.ScheduledRestore,
-		scheduledBackupStores:    opts.ScheduledBackupStores,
-		logger:                   opts.Logger,
+		generationAuthority:        opts.GenerationAuthority,
+		generationOwner:            opts.GenerationOwner,
+		generationBudget:           presence.NewRecoveryResultBudget(presence.RecoveryResultMaxRows, presence.RecoveryResultMaxBytes),
+		authority:                  opts.Authority,
+		owner:                      opts.Owner,
+		ownerRoutes:                opts.OwnerRoutes,
+		delivery:                   opts.Delivery,
+		managerConnections:         opts.ManagerConnections,
+		managerLogs:                opts.ManagerLogs,
+		managerControllerRaft:      opts.ManagerControllerRaft,
+		managerSlotRaft:            opts.ManagerSlotRaft,
+		managerChannels:            opts.ManagerChannels,
+		managerChannelObservations: opts.ManagerChannelObservations,
+		managerMessageRetention:    opts.ManagerMessageRetention,
+		managerLatestMessages:      opts.ManagerLatestMessages,
+		managerDBInspect:           opts.ManagerDBInspect,
+		managerAppLogs:             opts.ManagerAppLogs,
+		managerNodeConfig:          opts.ManagerNodeConfig,
+		managerDiagnostics:         opts.ManagerDiagnostics,
+		managerTaskAudit:           opts.ManagerTaskAudit,
+		managerGoroutines:          opts.ManagerGoroutines,
+		managerPlugins:             opts.ManagerPlugins,
+		nodeLifecycle:              opts.NodeLifecycle,
+		nodeReadiness:              opts.NodeReadiness,
+		controllerVoterReadiness:   opts.ControllerVoterReadiness,
+		controllerVoterPreparer:    opts.ControllerVoterPreparer,
+		nodeLifecycleClusterID:     opts.NodeLifecycleClusterID,
+		nodeLifecycleJoinToken:     opts.NodeLifecycleJoinToken,
+		pluginHTTPRoutes:           opts.PluginHTTPRoutes,
+		scheduledBackup:            opts.ScheduledBackup,
+		scheduledBackupProbe:       opts.ScheduledBackupProbe,
+		scheduledRestore:           opts.ScheduledRestore,
+		scheduledBackupStores:      opts.ScheduledBackupStores,
+		logger:                     opts.Logger,
 	}
 }
 
 // HandlePresenceAuthorityRPC handles one encoded presence authority RPC payload.
 func (a *Adapter) HandlePresenceAuthorityRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	if isGenerationFrame(payload) {
+		return a.handlePresenceGeneration(ctx, payload, false)
+	}
 	req, err := decodePresenceRPCRequest(payload)
 	if err != nil {
 		a.rpcLogger().Warn("presence authority rpc decode failed",
@@ -565,6 +586,9 @@ func (a *Adapter) handlePresenceEndpointsByTargets(ctx context.Context, groups [
 
 // HandlePresenceOwnerRPC handles one encoded presence owner-action RPC payload.
 func (a *Adapter) HandlePresenceOwnerRPC(ctx context.Context, payload []byte) ([]byte, error) {
+	if isGenerationFrame(payload) {
+		return a.handlePresenceGeneration(ctx, payload, true)
+	}
 	req, err := decodePresenceRPCRequest(payload)
 	if err != nil {
 		a.rpcLogger().Warn("presence owner rpc decode failed",
@@ -573,6 +597,9 @@ func (a *Adapter) HandlePresenceOwnerRPC(ctx context.Context, payload []byte) ([
 			wklog.Error(err),
 		)
 		return nil, err
+	}
+	if req.Op == presenceOpReadOwnerRouteCalls {
+		return a.handleOwnerRouteCalls(ctx, req)
 	}
 	if req.Op == presenceOpReadOwnerRoutesByTargets {
 		return a.handleOwnerRoutesByTargets(ctx, req)
@@ -628,7 +655,39 @@ func (a *Adapter) rpcLogger() wklog.Logger {
 }
 
 func (a *Adapter) logPresenceAuthorityError(req presenceRPCRequest, status string, err error) {
-	if err == nil || status != rpcStatusRejected {
+	if err == nil {
+		return
+	}
+	// Activation failures retain their closed authority-side phase because the
+	// compatible RPC status intentionally omits source errors. Exclude lookups,
+	// identities and cause text so recipient fanout cannot amplify these logs.
+	if (status == rpcStatusRouteNotReady || status == rpcStatusContextDeadlineExceeded) &&
+		(req.Op == presenceOpRegisterRoute || req.Op == presenceOpCommitRoute) {
+		event := "internal.access.node.presence_activation_not_ready"
+		message := "presence activation authority not ready"
+		if status == rpcStatusContextDeadlineExceeded {
+			event = "internal.access.node.presence_activation_deadline"
+			message = "presence activation authority deadline"
+		}
+		phase := presence.ActivationFailurePhase(err).String()
+		if phase == "" {
+			phase = "unknown"
+		}
+		fields := []wklog.Field{
+			wklog.Event(event),
+			wklog.String("op", req.Op), wklog.String("status", status),
+			wklog.String("activation_phase", phase),
+			wklog.Int("hashSlot", int(req.Target.HashSlot)),
+			wklog.Uint64("slotID", uint64(req.Target.SlotID)), wklog.LeaderNodeID(req.Target.LeaderNodeID)}
+		if req.Op == presenceOpRegisterRoute {
+			if hash := presence.ActivationRouteHash(req.Route.OwnerNodeID, req.Route.OwnerBootID, req.Route.SessionID); hash != [16]byte{} {
+				fields = append(fields, wklog.String("activation_route_hash", fmt.Sprintf("%x", hash)))
+			}
+		}
+		a.rpcLogger().Warn(message, presencelog.AppendRecoveryProviderFailure(fields, err)...)
+		return
+	}
+	if status != rpcStatusRejected {
 		return
 	}
 	fields := []wklog.Field{

@@ -3,6 +3,7 @@ package chatlifecycle
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,6 +151,166 @@ func TestProductionEvidenceControllerWritesOperatorStopFinalAfterJoinedLifecycle
 	}
 }
 
+func TestProductionEvidenceControllerWritesFailedCheckpointReportFromDrainedSnapshots(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		losses  uint64
+		outcome VerdictOutcome
+		cause   VerdictCause
+	}{
+		{name: "readiness_timeout", outcome: VerdictHarnessInvalid, cause: VerdictCauseInvalidObservation},
+		{name: "loss_in_drain", losses: 1, outcome: VerdictProductFailure, cause: VerdictCauseMessageLoss},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			checkFailedCheckpointReport(t, scenario.losses, scenario.outcome, scenario.cause)
+		})
+	}
+}
+
+func checkFailedCheckpointReport(t *testing.T, losses uint64, outcome VerdictOutcome, cause VerdictCause) {
+	t.Helper()
+	cfg := RehearsalConfig()
+	cfg.RunID = "production-terminal-checkpoint-failure"
+	start := time.Unix(1_960_000_000, 0).UTC()
+	fence := WorkerFence{RunID: cfg.RunID, AssignmentID: "production-terminal-checkpoint", Generation: 4}
+	accounting := NewMetaCreateAccounting()
+	controller, err := NewProductionEvidenceController(ProductionEvidenceControllerOptions{
+		Config: cfg, OutputDir: t.TempDir(), Observation: newProductionControllerObservation(cfg, start),
+		Lifecycle: &productionControllerLifecycle{snapshot: LifecycleProofSnapshot{ReheatLatency: newWorkerHistogramSnapshot()}, done: make(chan struct{})},
+		Meta:      &productionControllerMeta{accounting: accounting}, MetaAccounting: accounting,
+		Dataset:        &productionControllerDataset{digest: hashReportValue("failed-checkpoint-dataset")},
+		SlotAssignment: mustInitialLifecycleSlotAssignment(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controller.Close()
+	ctx := context.Background()
+	run := CoordinatorRunStart{Config: cfg, Fence: fence, StartedAt: start}
+	if err := controller.Begin(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := cfg.measuredDuration() + 5*time.Second
+	final := productionControllerQualifiedSnapshots(cfg, fence, 8, elapsed, WorkerPhaseFinal, 8)
+	final[0].Messages.Losses = losses
+	if err := controller.Finalize(ctx, CoordinatorFinalCut{
+		Start: run, At: start.Add(elapsed), Decision: CoordinatorHarnessInvalid, CheckpointFailed: true, FinalSnapshots: final,
+	}); err != nil {
+		t.Fatalf("%v (%+v), cause %v", err, finalizationDiagnostic(err, "", ""), errors.Unwrap(err))
+	}
+	report, err := ReadCurrentReport(filepath.Join(controller.OutputDir(), "final.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Stage != StageRehearsal || !report.Final || !report.Verdict.Terminal || report.Verdict.Outcome != outcome ||
+		report.Verdict.Cause != cause || len(report.Workers) != 3 {
+		t.Fatalf("final report verdict = %+v, worker count %d", report.Verdict, len(report.Workers))
+	}
+	if _, err := os.Stat(filepath.Join(controller.OutputDir(), "final.md")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProductionEvidenceControllerWritesStoppedFormalHeapFailure(t *testing.T) {
+	t.Run("before_qualification", func(t *testing.T) { checkStoppedFormalHeapFailure(t, 8) })
+	t.Run("at_qualification", func(t *testing.T) { checkStoppedFormalHeapFailure(t, 24) })
+}
+
+func checkStoppedFormalHeapFailure(t *testing.T, lastHour uint64) {
+	t.Helper()
+	cfg := FormalConfig()
+	cfg.RunID = "formal-heap-failure"
+	start := time.Unix(1_960_000_000, 0).UTC()
+	fence := WorkerFence{RunID: cfg.RunID, AssignmentID: "formal-heap-failure", Generation: 1}
+	observation := newProductionControllerObservation(cfg, start)
+	accounting := NewMetaCreateAccounting()
+	output := t.TempDir()
+	controller, err := NewProductionEvidenceController(ProductionEvidenceControllerOptions{
+		Config: cfg, OutputDir: output, Observation: observation, Continuous: true,
+		Lifecycle: &productionControllerLifecycle{snapshot: LifecycleProofSnapshot{ReheatLatency: newWorkerHistogramSnapshot()}, done: make(chan struct{})},
+		Meta:      &productionControllerMeta{accounting: accounting}, MetaAccounting: accounting,
+		Dataset:        &productionControllerDataset{digest: hashReportValue("formal-heap-failure-dataset")},
+		SlotAssignment: mustInitialLifecycleSlotAssignment(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controller.Close()
+	ctx := context.Background()
+	run := CoordinatorRunStart{Config: cfg, Fence: fence, StartedAt: start}
+	if err := controller.Begin(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	var decision CoordinatorOutcome
+	var running []WorkerSnapshot
+	for hour := uint64(0); hour <= lastHour; hour++ {
+		elapsed := time.Duration(hour) * time.Hour
+		observation.snapshot.Sequence = hour + 1
+		observation.snapshot.At = start.Add(elapsed)
+		if hour == lastHour {
+			observation.snapshot.Resources[1].HeapBytes = 106
+			observation.snapshot.ResourceEvidence.Nodes[1].HeapEndBytes = 106
+		}
+		running = productionControllerQualifiedSnapshots(cfg, fence, hour+1, elapsed+time.Second, WorkerPhaseRunning, 1201*(hour+1))
+		kind := CoordinatorCutPeriodic
+		if elapsed == cfg.Thresholds.Timeline.Checkpoint {
+			kind = CoordinatorCutQualification
+		}
+		decision, err = controller.Observe(ctx, CoordinatorEvidenceCut{
+			Start: run, Kind: kind, At: start.Add(elapsed + time.Second), Snapshots: running,
+		})
+		if err != nil || (hour < lastHour && decision != "") {
+			t.Fatalf("hour %d observation = %q/%v", hour, decision, err)
+		}
+	}
+	if decision != CoordinatorProductFailure {
+		t.Fatalf("hour %d decision = %q, want product failure", lastHour, decision)
+	}
+
+	elapsed := time.Duration(lastHour)*time.Hour + 2*time.Second
+	sequence, count := lastHour+2, 1201*(lastHour+1)
+	final := productionControllerQualifiedSnapshots(cfg, fence, sequence, elapsed, WorkerPhaseFinal, count)
+	cut := CoordinatorFinalCut{
+		Start: run, At: start.Add(elapsed), Decision: decision, Prepare: running, FinalSnapshots: final,
+	}
+	if lastHour == 8 {
+		wrong := cut
+		wrong.FinalSnapshots = productionControllerQualifiedSnapshots(cfg, fence, sequence, elapsed, WorkerPhaseRunning, count)
+		if err := controller.Finalize(ctx, wrong); err == nil {
+			t.Fatal("early formal failure accepted running Workers as Stop evidence")
+		}
+		wrong.FinalSnapshots[0].Phase = WorkerPhaseFinal
+		if err := controller.Finalize(ctx, wrong); err == nil {
+			t.Fatal("early formal failure accepted mixed stopped and running Workers")
+		}
+	}
+	if err := controller.Finalize(ctx, cut); err != nil {
+		t.Fatalf("stopped formal failure: %v (%+v)", err, finalizationDiagnostic(err, "", ""))
+	}
+	reportPath := filepath.Join(output, "final.json")
+	report, err := ReadCurrentReport(reportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Stage != StageFormal || report.Kind != CheckpointFinal || !report.Final || report.Continue || report.Continuous ||
+		report.Verdict.Outcome != VerdictProductFailure || report.Verdict.Cause != VerdictCauseHeapGrowth {
+		t.Fatalf("stopped formal report = %s %q/%q, final=%t continue=%t continuous=%t", report.Kind, report.Verdict.Outcome,
+			report.Verdict.Cause, report.Final, report.Continue, report.Continuous)
+	}
+	for _, worker := range report.Workers {
+		if worker.Phase != WorkerPhaseFinal || worker.SnapshotSequence != sequence {
+			t.Fatalf("stopped formal worker = %+v", worker)
+		}
+	}
+	markdown, err := os.ReadFile(filepath.Join(output, "final.md"))
+	if err != nil || !strings.Contains(string(markdown), string(VerdictCauseHeapGrowth)) {
+		t.Fatalf("stopped formal markdown lacks heap failure: %v", err)
+	}
+	if _, err := PrepareCapacityConfig(cfg, report, reportPath); err == nil {
+		t.Fatal("failed formal report authorized capacity")
+	}
+}
+
 func TestProductionEvidenceControllerArmsObservationBeforeDatasetProbe(t *testing.T) {
 	cfg := LocalConfig()
 	cfg.RunID = "production-controller-observation-order"
@@ -211,10 +372,11 @@ func TestProductionEvidenceControllerContinuesFormalBoundaryWithoutRestartingEvi
 	controller.mu.Lock()
 	controller.recorder.qualificationCaptured = true
 	controller.frozen = VerdictSnapshot{Outcome: VerdictPass, Cause: VerdictCauseCompleted, Terminal: true}
+	seedProductionControllerLatencyWindow(t, controller, start, start.Add(72*time.Hour))
 	controller.lastObservation = observation.Snapshot()
 	controller.lastObservationID = controller.lastObservation.Sequence
 	controller.mu.Unlock()
-	running := productionControllerWorkerSnapshots(cfg, fence, 1, 72*time.Hour, WorkerPhaseRunning)
+	running := productionControllerQualifiedSnapshots(cfg, fence, 1, 72*time.Hour, WorkerPhaseRunning, 1201)
 	if err := controller.Finalize(context.Background(), CoordinatorFinalCut{
 		Start: startCut, At: start.Add(72 * time.Hour), Decision: CoordinatorCompleted,
 		Prepare: running, FinalSnapshots: running, Continuous: true,
@@ -286,7 +448,15 @@ func TestProductionEvidenceControllerFreezesRehearsalPassWithoutFormalLongWindow
 		strings.Contains(string(startBody), cfg.RunID) || strings.Contains(string(startBody), fence.AssignmentID) {
 		t.Fatalf("bounded run-start receipt = %q/%v", startBody, err)
 	}
-	prepare := productionControllerWorkerSnapshots(cfg, fence, 1, 2*time.Hour, WorkerPhaseRunning)
+	// A real post-warmup statistics interval is distinct from the uncompleted long resource windows.
+	for index := uint64(0); index < 120; index++ {
+		elapsed := 110*time.Minute + time.Duration(index)*5*time.Second
+		snapshots := productionControllerQualifiedSnapshots(cfg, fence, index+1, elapsed, WorkerPhaseRunning, index*10+1)
+		if decision, err := controller.Observe(context.Background(), CoordinatorEvidenceCut{Start: startCut, Kind: CoordinatorCutPeriodic, At: start.Add(elapsed), Snapshots: snapshots}); err != nil || decision != "" {
+			t.Fatalf("qualifying rehearsal cut %d = %s/%v", index, decision, err)
+		}
+	}
+	prepare := productionControllerQualifiedSnapshots(cfg, fence, 121, 2*time.Hour, WorkerPhaseRunning, 1201)
 	decision, err := controller.Observe(context.Background(), CoordinatorEvidenceCut{
 		Start: startCut, Kind: CoordinatorCutTerminal, At: start.Add(2 * time.Hour), Snapshots: prepare,
 	})
@@ -298,7 +468,7 @@ func TestProductionEvidenceControllerFreezesRehearsalPassWithoutFormalLongWindow
 		!strings.Contains(string(statusBody), `"recent_events"`) {
 		t.Fatalf("live diagnostic status = %q/%v", statusBody, err)
 	}
-	final := productionControllerWorkerSnapshots(cfg, fence, 2, 2*time.Hour+time.Second, WorkerPhaseFinal)
+	final := productionControllerQualifiedSnapshots(cfg, fence, 122, 2*time.Hour+time.Second, WorkerPhaseFinal, 1201)
 	if err := controller.Finalize(context.Background(), CoordinatorFinalCut{
 		Start: startCut, At: start.Add(2*time.Hour + time.Second), Decision: decision,
 		Prepare: prepare, FinalSnapshots: final,

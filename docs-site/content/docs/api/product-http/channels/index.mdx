@@ -17,7 +17,7 @@ description: Channel 元数据、订阅者与名单管理。
 <Card href="/zh/api/product-http/channels/setChannelDenylistMembers" title="替换 Channel 拒绝列表" description="先移除旧列表再添加给定值；入口只校验 channel_id。" />
 <Card href="/zh/api/product-http/channels/removeChannelDenylistMembers" title="移除 Channel 拒绝列表成员" description="从派生 Channel 拒绝列表移除给定 UID 字符串。" />
 <Card href="/zh/api/product-http/channels/removeAllChannelDenylistMembers" title="移除全部 Channel 拒绝列表成员" description="通过内部有界遍历清空派生拒绝列表。" />
-<Card href="/zh/api/product-http/channels/addChannelAllowlistMembers" title="添加 Channel 允许列表成员" description="把非空白 UID 加入派生 Channel 允许列表。" />
+<Card href="/zh/api/product-http/channels/addChannelAllowlistMembers" title="添加 Channel 允许列表成员" description="将非空白 UID 加入频道允许列表。个人频道会准备双方成员关系，并仅刷新白名单所属用户的会话激活时间。" />
 <Card href="/zh/api/product-http/channels/setChannelAllowlistMembers" title="替换 Channel 允许列表" description="先移除旧列表再添加给定值；入口只校验 channel_id。" />
 <Card href="/zh/api/product-http/channels/removeChannelAllowlistMembers" title="移除 Channel 允许列表成员" description="从派生 Channel 允许列表移除非空白 UID。" />
 <Card href="/zh/api/product-http/channels/removeAllChannelAllowlistMembers" title="移除全部 Channel 允许列表成员" description="通过内部有界遍历清空派生允许列表。" />

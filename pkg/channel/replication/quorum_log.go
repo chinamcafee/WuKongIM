@@ -8,6 +8,7 @@ import (
 	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	"github.com/WuKongIM/WuKongIM/pkg/protocol/publication"
 	"github.com/WuKongIM/WuKongIM/pkg/quorumlog"
 )
@@ -42,6 +43,12 @@ type quorumLogConfig struct {
 	MaxProposalRecords  int
 	MaxProposalBytes    int
 	MaxRetainedCommands int
+	// PromiseActive reports the committed one-way Controller activation of
+	// authority promises. Once true, Install promises its authority on the
+	// recovery probe quorum instead of writing the in-log barrier, because the
+	// log index is message_seq; every append then carries its writer authority.
+	// Nil keeps the barrier protocol.
+	PromiseActive func() bool
 }
 
 // quorumLog owns authority fencing, one sequencer per resident Channel, and
@@ -66,18 +73,21 @@ type quorumChannel struct {
 	frontier  ReplicaState
 	hw        uint64
 	ready     bool
-	pending   *retainedProposal
+	pending   *durableProposal
 	// inflight marks an asynchronous round that owns this sequencer without
 	// holding mu; every other admission is backpressured until it resolves.
 	inflight bool
-	retained map[ch.CommandID]retainedProposal
+	// Committed retries need only their verified manifest. The installed
+	// generation owns the authority and the manifest already binds the range.
+	retained map[ch.CommandID]ch.ProposalManifest
 	order    []ch.CommandID
-}
-
-type retainedProposal struct {
-	proposal durableProposal
-	receipt  Receipt
-	durable  bool
+	// promised is the authority whose durable promise quorum proved the
+	// installed frontier; zero after a barrier-mode install. A promised
+	// frontier may keep an older authority's tail because no barrier is written.
+	promised AuthorityID
+	// progress holds per-voter durable proofs for retention safety; it has its
+	// own lock so readers never wait on Install's sequencer critical section.
+	progress durableProgress
 }
 
 func newQuorumLog(cfg quorumLogConfig) (*quorumLog, error) {
@@ -94,7 +104,16 @@ func newQuorumLog(cfg quorumLogConfig) (*quorumLog, error) {
 	return &quorumLog{cfg: cfg, commands: commands, channels: make(map[ch.ChannelKey]*quorumChannel, cfg.MaxChannels)}, nil
 }
 
-func (l *quorumLog) Install(ctx context.Context, authority Authority) (Installed, error) {
+// Install grants a recovered frontier only after a complete quorum proof.
+// Incomplete proofs retain their cause and public readiness identity so callers
+// can retry without treating storage failures or conflicting content as pending.
+func (l *quorumLog) Install(ctx context.Context, authority Authority) (installed Installed, err error) {
+	defer func() {
+		if !errors.Is(err, ch.ErrNotReady) &&
+			(errors.Is(err, errRecoveryProbeIncomplete) || errors.Is(err, errRecoveryQuorumUnavailable)) {
+			err = errors.Join(ch.ErrNotReady, err)
+		}
+	}()
 	if l == nil || ctx == nil || !validAuthority(authority) || len(authority.Voters) > l.cfg.MaxVoters || len(authority.Voters)+len(authority.Learners) > l.cfg.MaxVoters+1 || (len(authority.Learners) > 0 && l.cfg.RepairAuthorities == nil) || authority.Leader != l.cfg.Local {
 		return Installed{}, ch.ErrInvalidConfig
 	}
@@ -129,11 +148,11 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (Installed
 				return Installed{Authority: state.authority.ID, LEO: state.frontier.LEO, HW: state.hw}, nil
 			}
 		case 1:
-			fenceQuorumChannel(state, authority, l.cfg.MaxRetainedCommands)
+			fenceQuorumChannel(state, authority)
 			authorityAdvanced = true
 		}
 	} else {
-		fenceQuorumChannel(state, authority, l.cfg.MaxRetainedCommands)
+		fenceQuorumChannel(state, authority)
 		authorityAdvanced = true
 	}
 	if authorityAdvanced && l.cfg.RepairAuthorities != nil {
@@ -142,21 +161,26 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (Installed
 	// Installation proves recovered state even while a migration fences business
 	// writes. Commit retains the fence until authoritative metadata clears it.
 
+	// The promise mode is chosen once per installation. Probes then promise
+	// the authority before reporting, so the probe quorum is also the fence.
+	promise := l.writerFor(authority.ID)
 	request := recoveryProbeRequest{
 		ChannelKey: authority.Key, ChannelID: authority.ChannelID, Leader: authority.Leader,
 		Voters: authority.Voters, Quorum: authority.WriteQuorum, Timeout: l.cfg.RecoveryTimeout,
+		Promise: promise,
 	}
 	selection, err := recoverQuorumPrefix(ctx, request, l.cfg.Recovery)
 	if err != nil {
 		return Installed{}, err
 	}
 	if selection.NeedsConvergence {
-		if err := l.convergeRecoverySuffix(ctx, authority, selection); err != nil {
+		if err := l.convergeRecoverySuffix(ctx, authority, selection, promise); err != nil {
 			return Installed{}, err
 		}
 		selection, err = recoverQuorumPrefix(ctx, recoveryProbeRequest{
 			ChannelKey: authority.Key, ChannelID: authority.ChannelID, Leader: authority.Leader,
 			Voters: authority.Voters, Quorum: authority.WriteQuorum, Timeout: l.cfg.RecoveryTimeout,
+			Promise: promise,
 		}, l.cfg.Recovery)
 		if err != nil {
 			return Installed{}, err
@@ -178,9 +202,10 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (Installed
 	// authority fence. Its first business proposal carries the complete current
 	// authority and makes that proof durable in the same quorum round. A
 	// non-empty frontier still needs the barrier before it can accept a proposal
-	// under a different authority.
-	if recovered != (ReplicaState{}) && !frontierUsesAuthority(recovered, authority.ID) {
-		barrier, barrierErr := writeCurrentTermBarrier(ctx, authority, recovered, l.cfg.Durability)
+	// under a different authority, unless the probe quorum already holds the
+	// durable promise for this authority: then no log index is consumed.
+	if promise == (AuthorityID{}) && recovered != (ReplicaState{}) && !frontierUsesAuthority(recovered, authority.ID) {
+		barrier, barrierErr := writeCurrentTermBarrier(ctx, authority, recovered, l.cfg.Durability, state.progress.sink(authority.ID))
 		if barrierErr != nil {
 			return Installed{}, barrierErr
 		}
@@ -189,22 +214,36 @@ func (l *quorumLog) Install(ctx context.Context, authority Authority) (Installed
 
 	state.frontier = installedFrontier
 	state.hw = installedFrontier.LEO
+	state.promised = promise
 	state.ready = true
 	state.pending = nil
-	state.retained = make(map[ch.CommandID]retainedProposal, l.cfg.MaxRetainedCommands)
+	// Empty and sparse Channels pay for current receipts, not future retry headroom.
+	state.retained = nil
 	state.order = state.order[:0]
 	l.scheduleLearners(state, 1)
 	return Installed{Authority: authority.ID, LEO: state.frontier.LEO, HW: state.hw}, nil
 }
 
-func fenceQuorumChannel(state *quorumChannel, authority Authority, retainedCapacity int) {
+// writerFor returns authority once Controller activation of authority promises
+// is observed, and zero before it. Peers that predate promises never receive a
+// writer or promise because activation requires every node to support them.
+func (l *quorumLog) writerFor(authority AuthorityID) AuthorityID {
+	if l.cfg.PromiseActive == nil || !l.cfg.PromiseActive() {
+		return AuthorityID{}
+	}
+	return authority
+}
+
+func fenceQuorumChannel(state *quorumChannel, authority Authority) {
 	state.released = false
 	state.authority = cloneAuthority(authority)
+	state.progress.reset(authority.ID)
 	state.frontier = ReplicaState{}
 	state.hw = 0
+	state.promised = AuthorityID{}
 	state.ready = false
 	state.pending = nil
-	state.retained = make(map[ch.CommandID]retainedProposal, retainedCapacity)
+	state.retained = nil
 	state.order = state.order[:0]
 }
 
@@ -227,6 +266,11 @@ func (l *quorumLog) Release(key ch.ChannelKey, expected AuthorityID) bool {
 		l.mu.Unlock()
 		state.mu.Unlock()
 		return false
+	}
+	if l.cfg.RepairAuthorities != nil {
+		// Keep this under the sequencer locks: a reinstall of the same durable
+		// authority must not be retired by its predecessor's delayed Release.
+		l.cfg.RepairAuthorities.ReleaseAuthority(key, expected)
 	}
 	state.released = true
 	state.ready = false
@@ -253,7 +297,7 @@ func (l *quorumLog) validProposal(ctx context.Context, proposal Proposal) bool {
 // beginLocked validates authority and sequencing for one proposal. It either
 // returns a completed receipt (done) or the retained proposal whose durability
 // round the caller must run; created reports that a new pending was sealed.
-func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, proposal Proposal) (receipt Receipt, round retainedProposal, done, created bool, err error) {
+func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, proposal Proposal) (receipt Receipt, round durableProposal, done, created bool, err error) {
 	if !state.ready {
 		return Receipt{}, round, false, false, ch.ErrNotReady
 	}
@@ -266,17 +310,14 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 	if state.inflight {
 		return Receipt{}, round, false, false, ch.ErrBackpressured
 	}
-	if retained, ok := state.retained[proposal.CommandID]; ok {
-		if !sameProposalContent(retained.proposal, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
+	if manifest, ok := state.retained[proposal.CommandID]; ok {
+		if !sameProposalContent(manifest, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
 			return Receipt{}, round, false, false, ch.ErrLogConflict
 		}
-		if retained.durable {
-			return retained.receipt, round, true, false, nil
-		}
-		return Receipt{}, retained, false, false, nil
+		return receiptForManifest(state.authority.ID, manifest), round, true, false, nil
 	}
-	if state.pending != nil && state.pending.proposal.manifest.CommandID == proposal.CommandID {
-		if !sameProposalContent(state.pending.proposal, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
+	if state.pending != nil && state.pending.manifest.CommandID == proposal.CommandID {
+		if !sameProposalContent(state.pending.manifest, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
 			return Receipt{}, round, false, false, ch.ErrLogConflict
 		}
 		return Receipt{}, *state.pending, false, false, nil
@@ -290,19 +331,28 @@ func (l *quorumLog) beginLocked(ctx context.Context, state *quorumChannel, propo
 	if err != nil {
 		return Receipt{}, round, false, false, err
 	}
+	durable.writer = l.writerFor(state.authority.ID)
 	if l.cfg.Funding != nil && !proposal.MQTTSourceActivation && !proposal.MQTTReplayAnchor && !proposal.MQTTReplayRetirement {
 		if err := l.cfg.Funding.fundStorage(ctx, state.authority, durable); err != nil {
 			return Receipt{}, round, false, false, errors.Join(ch.ErrAppendNotSubmitted, err)
 		}
 	}
-	round = retainedProposal{proposal: durable}
-	pending := round
-	state.pending = &pending
-	return Receipt{}, round, false, true, nil
+	state.pending = &durable
+	return Receipt{}, durable, false, true, nil
 }
 
 // resolveRoundLocked applies one terminal durability result to the sequencer.
-func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel, retained retainedProposal, result durableRoundResult, err error) (Receipt, error) {
+func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel, round durableProposal, result durableRoundResult, err error) (Receipt, error) {
+	if err != nil && errors.Is(err, ch.ErrStaleMeta) {
+		// A replica refused this authority for a newer one: this sequencer is a
+		// stale owner. Unknown local debt stays pending until a reinstall, which
+		// a newer promise also refuses.
+		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
+			state.pending = nil
+		}
+		state.ready = false
+		return Receipt{}, ch.ErrStaleMeta
+	}
 	if err != nil {
 		// Definitively unwritten rounds release pending sequencing, never unknown debt.
 		if result.outcome == ch.AppendOutcomeDefinitelyNotWritten {
@@ -312,15 +362,15 @@ func (l *quorumLog) resolveRoundLocked(ctx context.Context, state *quorumChannel
 			state.pending = nil
 			return l.reconcileCommandConflict(ctx, state, Proposal{
 				Key: state.authority.Key, Expected: state.authority.ID,
-				CommandID: retained.proposal.manifest.CommandID, Records: retained.proposal.records,
-				MQTTSourceActivation: retained.proposal.manifest.Version == quorumlog.MQTTSourceProposalManifestVersion,
-				MQTTReplayAnchor:     retained.proposal.manifest.Version == quorumlog.MQTTReplayAnchorProposalManifestVersion,
-				MQTTReplayRetirement: retained.proposal.manifest.Version == quorumlog.MQTTReplayRetirementProposalManifestVersion,
+				CommandID: round.manifest.CommandID, Records: round.records,
+				MQTTSourceActivation: round.manifest.Version == quorumlog.MQTTSourceProposalManifestVersion,
+				MQTTReplayAnchor:     round.manifest.Version == quorumlog.MQTTReplayAnchorProposalManifestVersion,
+				MQTTReplayRetirement: round.manifest.Version == quorumlog.MQTTReplayRetirementProposalManifestVersion,
 			})
 		}
 		return Receipt{}, err
 	}
-	return l.finishCommit(state, retained, result)
+	return l.finishCommit(state, round, result)
 }
 
 func (l *quorumLog) Commit(ctx context.Context, proposal Proposal) (Receipt, error) {
@@ -349,15 +399,20 @@ func (l *quorumLog) commitLocked(ctx context.Context, state *quorumChannel, prop
 	if err != nil || done {
 		return receipt, err
 	}
-	result, err := runDurableRound(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round.proposal, l.cfg.Durability)
-	return l.resolveRoundLocked(ctx, state, round, result, err)
+	result, err := runDurableRoundWithProofs(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(state.authority.ID))
+	decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
+	receipt, err = l.resolveRoundLocked(ctx, state, round, result, err)
+	decisionPhase.End(rpctrace.ResultFor(err))
+	return receipt, err
 }
 
 // SubmitCommit starts the same protocol as Commit without holding the caller
 // until durability. A nil return transfers exactly one complete callback,
 // possibly inline; an error transfers none. The Channel sequencer stays owned
 // by the round until its terminal result and is released before complete runs,
-// so complete may re-enter this log for the same Channel.
+// permitting already-durable same-Channel retries. A completion handler must
+// not synchronously wait for an operation requiring a subsequent peer completion
+// on that Channel; return control to its existing owner before such a wait.
 func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complete func(Receipt, error)) error {
 	if complete == nil || !l.validProposal(ctx, proposal) {
 		return ch.ErrInvalidConfig
@@ -383,7 +438,8 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 	authority := cloneAuthority(state.authority)
 	state.inflight = true
 	state.mu.Unlock()
-	err = startDurableRound(ctx, l.cfg.Local, authority.Voters, authority.WriteQuorum, round.proposal, l.cfg.Durability, func(result durableRoundResult, err error) {
+	err = startDurableRound(ctx, l.cfg.Local, authority.Voters, authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(authority.ID), func(result durableRoundResult, err error) {
+		decisionPhase := rpctrace.BeginAppendPhase(ctx, rpctrace.StageChannelQuorumDecision)
 		state.mu.Lock()
 		var receipt Receipt
 		if state.authority.ID != authority.ID {
@@ -393,13 +449,14 @@ func (l *quorumLog) SubmitCommit(ctx context.Context, proposal Proposal, complet
 		}
 		state.inflight = false
 		state.mu.Unlock()
+		decisionPhase.End(rpctrace.ResultFor(err))
 		complete(receipt, err)
 	})
 	if err != nil {
 		state.mu.Lock()
 		state.inflight = false
 		// A rejected start dispatched nothing, so a newly sealed range is unwritten.
-		if created && state.pending != nil && state.pending.proposal.manifest.CommandID == proposal.CommandID {
+		if created && state.pending != nil && state.pending.manifest.CommandID == proposal.CommandID {
 			state.pending = nil
 		}
 		state.mu.Unlock()
@@ -416,15 +473,15 @@ func (l *quorumLog) reconcileCommandConflict(ctx context.Context, state *quorumC
 		state.ready = false
 		return Receipt{}, ch.ErrStaleMeta
 	}
-	loaded, found, err := l.loadRetainedProposal(ctx, state, proposal.CommandID)
+	manifest, found, err := l.loadCommittedManifest(ctx, state, proposal.CommandID)
 	if err != nil {
 		return Receipt{}, err
 	}
-	if !found || !sameProposalContent(loaded.proposal, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
+	if !found || !sameProposalContent(manifest, proposal.Records, proposal.MQTTSourceActivation, proposal.MQTTReplayAnchor, proposal.MQTTReplayRetirement) {
 		return Receipt{}, ch.ErrLogConflict
 	}
-	l.remember(state, loaded)
-	return loaded.receipt, nil
+	l.remember(state, manifest)
+	return receiptForManifest(state.authority.ID, manifest), nil
 }
 
 // durableAuthorityAdvanced performs one bounded frontier read on the conflict
@@ -447,67 +504,54 @@ func (l *quorumLog) durableAuthorityAdvanced(ctx context.Context, state *quorumC
 	}, state.authority.ID) > 0
 }
 
-func (l *quorumLog) loadRetainedProposal(ctx context.Context, state *quorumChannel, command ch.CommandID) (retainedProposal, bool, error) {
+func (l *quorumLog) loadCommittedManifest(ctx context.Context, state *quorumChannel, command ch.CommandID) (ch.ProposalManifest, bool, error) {
 	results := l.commands.LookupCommands(ctx, []CommandLookup{{
 		ChannelKey: state.authority.Key, ChannelID: state.authority.ChannelID, CommandID: command,
 		MaxRecords: l.cfg.MaxProposalRecords, MaxBytes: l.cfg.MaxProposalBytes,
 	}})
 	if len(results) != 1 {
-		return retainedProposal{}, false, ch.ErrLogConflict
+		return ch.ProposalManifest{}, false, ch.ErrLogConflict
 	}
 	result := results[0]
 	if result.Err != nil {
-		return retainedProposal{}, false, result.Err
+		return ch.ProposalManifest{}, false, result.Err
 	}
 	if !result.Found {
-		return retainedProposal{}, false, nil
+		return ch.ProposalManifest{}, false, nil
 	}
 	manifest := result.Manifest
 	if !manifest.StructurallyValid() || manifest.CommandID != command || manifest.LastOffset > state.hw ||
 		manifest.ChannelEpoch != state.authority.ID.ChannelEpoch || manifest.LeaderTerm != state.authority.ID.LeaderTerm ||
 		manifest.FenceVersion != state.authority.ID.FenceVersion {
-		return retainedProposal{}, false, ch.ErrLogConflict
+		return ch.ProposalManifest{}, false, ch.ErrLogConflict
 	}
 	sealed, entries, ok := ch.SealProposalManifest(manifest, result.Records)
 	if !ok || sealed != manifest || len(entries) == 0 {
-		return retainedProposal{}, false, ch.ErrLogConflict
+		return ch.ProposalManifest{}, false, ch.ErrLogConflict
 	}
-	receipt := Receipt{
-		Authority: state.authority.ID, CommandID: command,
-		First: manifest.BaseOffset + 1, Last: manifest.LastOffset, HW: manifest.LastOffset,
-	}
-	return retainedProposal{proposal: durableProposal{
-		first: receipt.First, last: receipt.Last,
-		channelKey: state.authority.Key, channelID: state.authority.ChannelID, leader: state.authority.Leader,
-		manifest: manifest, committed: manifest.BaseOffset,
-	}, receipt: receipt, durable: true}, true, nil
+	return manifest, true, nil
 }
 
 // retryPending resumes exact MQTT control admission while its caller owns state.mu.
 // An asynchronous round owns the sequencer until its terminal callback joins.
-func (l *quorumLog) retryPending(ctx context.Context, state *quorumChannel, retained retainedProposal) (Receipt, error) {
+func (l *quorumLog) retryPending(ctx context.Context, state *quorumChannel, round durableProposal) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
 		return Receipt{}, err
 	}
 	if state.inflight {
 		return Receipt{}, ch.ErrBackpressured
 	}
-	result, err := runDurableRound(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, retained.proposal, l.cfg.Durability)
-	return l.resolveRoundLocked(ctx, state, retained, result, err)
+	result, err := runDurableRoundWithProofs(ctx, l.cfg.Local, state.authority.Voters, state.authority.WriteQuorum, round, l.cfg.Durability, state.progress.sink(state.authority.ID))
+	return l.resolveRoundLocked(ctx, state, round, result, err)
 }
 
-func (l *quorumLog) finishCommit(state *quorumChannel, retained retainedProposal, result durableRoundResult) (Receipt, error) {
+func (l *quorumLog) finishCommit(state *quorumChannel, proposal durableProposal, result durableRoundResult) (Receipt, error) {
 	if !result.localDurable || result.durableVotes < state.authority.WriteQuorum || !result.outcome.Durable() {
 		return Receipt{}, errDurableQuorumUnavailable
 	}
-	proposal := retained.proposal
 	_, entries, ok := ch.SealProposalManifest(proposal.manifest, proposal.records)
 	if !ok || len(entries) == 0 {
 		return Receipt{}, ch.ErrLogConflict
-	}
-	receipt := Receipt{
-		Authority: state.authority.ID, CommandID: proposal.manifest.CommandID,
-		First: proposal.first, Last: proposal.last, HW: proposal.last,
 	}
 	state.frontier = ReplicaState{
 		LEO: proposal.last, Committed: proposal.committed,
@@ -515,20 +559,22 @@ func (l *quorumLog) finishCommit(state *quorumChannel, retained retainedProposal
 	}
 	state.hw = proposal.last
 	state.pending = nil
-	retained.receipt = receipt
-	retained.durable = true
-	// The sealed manifest is sufficient to validate an exact durable retry.
-	// Payloads are needed only while an outcome is unresolved.
-	retained.proposal.records = nil
-	l.remember(state, retained)
+	l.remember(state, proposal.manifest)
 	l.scheduleLearners(state, proposal.first)
-	return receipt, nil
+	return receiptForManifest(state.authority.ID, proposal.manifest), nil
 }
 
-func (l *quorumLog) remember(state *quorumChannel, retained retainedProposal) {
-	command := retained.proposal.manifest.CommandID
+func receiptForManifest(authority AuthorityID, manifest ch.ProposalManifest) Receipt {
+	return Receipt{
+		Authority: authority, CommandID: manifest.CommandID,
+		First: manifest.BaseOffset + 1, Last: manifest.LastOffset, HW: manifest.LastOffset,
+	}
+}
+
+func (l *quorumLog) remember(state *quorumChannel, manifest ch.ProposalManifest) {
+	command := manifest.CommandID
 	if _, exists := state.retained[command]; exists {
-		state.retained[command] = retained
+		state.retained[command] = manifest
 		return
 	}
 	if len(state.order) == l.cfg.MaxRetainedCommands {
@@ -536,7 +582,10 @@ func (l *quorumLog) remember(state *quorumChannel, retained retainedProposal) {
 		copy(state.order, state.order[1:])
 		state.order = state.order[:len(state.order)-1]
 	}
-	state.retained[command] = retained
+	if state.retained == nil {
+		state.retained = make(map[ch.CommandID]ch.ProposalManifest)
+	}
+	state.retained[command] = manifest
 	state.order = append(state.order, command)
 }
 
@@ -638,22 +687,22 @@ func validProposalRecords(records []ch.Record, maxBytes int) bool {
 	return total <= maxBytes
 }
 
-func sameProposalContent(retained durableProposal, records []ch.Record, activation, anchor, retirement bool) bool {
-	if (retained.manifest.Version == quorumlog.MQTTReplayRetirementProposalManifestVersion) != retirement {
+func sameProposalContent(retained ch.ProposalManifest, records []ch.Record, activation, anchor, retirement bool) bool {
+	if (retained.Version == quorumlog.MQTTReplayRetirementProposalManifestVersion) != retirement {
 		return false
 	}
-	if (retained.manifest.Version == quorumlog.MQTTReplayAnchorProposalManifestVersion) != anchor {
+	if (retained.Version == quorumlog.MQTTReplayAnchorProposalManifestVersion) != anchor {
 		return false
 	}
-	if (retained.manifest.Version == quorumlog.MQTTSourceProposalManifestVersion) != activation {
+	if (retained.Version == quorumlog.MQTTSourceProposalManifestVersion) != activation {
 		return false
 	}
-	if retained.manifest.LastOffset < retained.manifest.BaseOffset ||
-		uint64(len(records)) != retained.manifest.LastOffset-retained.manifest.BaseOffset {
+	if retained.LastOffset < retained.BaseOffset ||
+		uint64(len(records)) != retained.LastOffset-retained.BaseOffset {
 		return false
 	}
-	manifest, _, ok := ch.SealProposalManifest(retained.manifest, records)
-	return ok && manifest == retained.manifest
+	manifest, _, ok := ch.SealProposalManifest(retained, records)
+	return ok && manifest == retained
 }
 
 func cloneRecords(records []ch.Record) []ch.Record {
@@ -708,7 +757,7 @@ func (l *quorumLog) scheduleLearners(state *quorumChannel, from uint64) {
 		sink.RecordFollowerRepair(followerRepair{
 			channelKey: state.authority.Key, channelID: state.authority.ChannelID,
 			leader: state.authority.Leader, follower: learner, manifest: state.frontier.Manifest,
-			needFrom: from, committed: state.hw,
+			needFrom: from, committed: state.hw, writer: l.writerFor(state.authority.ID),
 		})
 	}
 }

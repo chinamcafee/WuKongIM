@@ -31,7 +31,10 @@ It does not own reusable message, presence, delivery, or storage policy.
 2. Single or batched SEND maps immutable packet/session fields, calls one
    aligned message batch, records optional trace stages, and writes one SENDACK
    for every input item. Deferred batches use the same mapping and prechecks,
-   but core alone runs ACK closures in physical-session order across batches.
+   and core runs ACK closures for admitted sends in order within each key.
+   On WKProto, the adapter derives that key without allocation from the authenticated
+   sender, target and existing person/CMD rules. The key grants no permission.
+   Other protocols and unkeyed handlers use session order.
 3. Control frames map PING and RECVACK to best-effort presence/delivery work.
    The reserved terminal EVENT is strictly parsed into redacting proof values,
    validated, and sealed with its ACK under the exact session write lock;
@@ -41,6 +44,12 @@ It does not own reusable message, presence, delivery, or storage policy.
 
 - Missing activation UID is an authentication error; the adapter never writes
   CONNACK directly.
+- Activation errors may project the cause's immutable physical-round provider
+  evidence and anonymous original-route hash through an optional gateway log-field
+  capability. The shared presence formatter excludes raw identities; direct local
+  authority calls retain available stages, while plain remote status keeps provider
+  evidence unknown. Error classification,
+  unwrapping, rollback and protocol reasons remain unchanged.
 - Route movement and send-deadline failures map to retryable node-not-match
   SENDACK while observations keep timeout distinct.
 - Unauthenticated SEND becomes a SENDACK result rather than a raw protocol
@@ -63,10 +72,20 @@ It does not own reusable message, presence, delivery, or storage policy.
   exposed or logged. The usecase session identity must equal the authenticated
   gateway session before sealing.
 - Deadline failures may add bounded permission, pre-append, submitter, and
-  pre-submit budget timings to the existing warning. Planned shutdown fences
+  pre-submit budget timings to the existing warning. Owned submissions also
+  include a presence flag and per-job dependency/ready queue, sender and
+  pre-callback durations. Available single-item routing snapshots have a separate
+  presence flag, attempt counts and resolution/admission/local/remote/retry phases;
+  missing observations are omitted rather than reported as zero. Planned shutdown fences
   suppress only identity-bearing cancellation warnings, not observations.
+  Measured permission ingress rejections add a presence flag, reason bitmask,
+  active cohorts, owned calls/bytes and rejected request bytes to that existing
+  warning. Missing snapshots omit all six fields; SENDACK reasons stay unchanged.
 
 - Authenticated connections opt into body-free edit hints with `message_updates.enable` EVENT and receive `message_updates.ready`. Capability is connection-scoped; CONNECT and CMD meanings remain unchanged.
+
+
+- Optional attempt diagnostics carry the original core invocation token separately from usecase commands. Each batch item binds its own upper TraceID and records messages/result and normal WriteFrame callback intervals using existing clocks. Callback completion is not socket flush or client receipt. Derived same-process stage positions are not independent wall observations or cross-endpoint network latency.
 
 ## Read First
 

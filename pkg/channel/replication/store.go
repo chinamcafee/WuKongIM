@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 )
@@ -14,6 +15,10 @@ type LoadRequest struct {
 	// ProbeIndexes requests exact entry identities from the same consistent
 	// frontier view. Entries are returned in this order.
 	ProbeIndexes []uint64
+	// Promise, when set, is durably promised before the frontier is read, so
+	// every append accepted earlier is visible and every lower one afterwards
+	// is rejected. A higher existing promise fails the item with ch.ErrStaleMeta.
+	Promise AuthorityID
 }
 
 // LoadBatch groups a bounded set of local replica frontier reads.
@@ -70,15 +75,20 @@ func (c MutationClass) valid() bool {
 // Mutation is one synchronous exact replica write. Manifest is mandatory;
 // there is no caller-selectable durability or legacy append mode.
 type Mutation struct {
-	ChannelKey ch.ChannelKey
-	ChannelID  ch.ChannelID
-	Manifest   ch.ProposalManifest
-	Records    []ch.Record
-	Committed  uint64
+	// CommitObservation retains sampled owners only; it never enters peer wire.
+	CommitObservation rpctrace.CommitObservation `json:"-"`
+	ChannelKey        ch.ChannelKey
+	ChannelID         ch.ChannelID
+	Manifest          ch.ProposalManifest
+	Records           []ch.Record
+	Committed         uint64
 	// Class controls commit selection only; all classes remain synchronous.
 	Class MutationClass
 	// ServerAllocatedMessageIDs carries the leader's all-record allocator proof.
 	ServerAllocatedMessageIDs bool
+	// Writer is the issuing leader's authority fenced against this replica's
+	// durable promise; zero fences by the manifest's own authority.
+	Writer AuthorityID
 }
 
 // MutationResult is the closed per-item result of ReplicaStore.Sync.

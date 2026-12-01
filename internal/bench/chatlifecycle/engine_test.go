@@ -76,6 +76,7 @@ func TestEngineOwnsBoundedSessionsRelationshipsAndFutureWork(t *testing.T) {
 	if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
 		t.Fatalf("Advance granted traffic: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if got := fixture.factory.sentCount(); got != 1 {
 		t.Fatalf("sparse-online transport sends = %d, want one online-routed grant", got)
 	}
@@ -95,13 +96,14 @@ func TestEngineRegistersSendLatencyAtPhysicalAdmissionTime(t *testing.T) {
 	intent := fixture.intent(t, sender, fixture.identity.UID(1), 1, TrafficPerson)
 	ownerAt := fixture.clock.Now()
 	physicalAdmissionAt := ownerAt.Add(90 * time.Millisecond)
+	if err := fixture.engine.SubmitGranted(intent, ownerAt); err != nil {
+		t.Fatal(err)
+	}
 	fixture.clock.Set(physicalAdmissionAt)
-	if !fixture.pool.acquireSendLease(sender) {
-		t.Fatal("acquireSendLease() = false")
+	if _, err := fixture.engine.Advance(ownerAt); err != nil {
+		t.Fatal(err)
 	}
-	if err := fixture.engine.processAttempt(context.Background(), intent, 0, ownerAt); err != nil {
-		t.Fatalf("processAttempt: %v", err)
-	}
+	waitForEngineAdmissions(t, fixture.engine)
 
 	fixture.verifier.sendMu.Lock()
 	registeredAt := fixture.verifier.pending[intent.Logical.ClientMsgNo].registeredAt
@@ -178,6 +180,7 @@ func TestEngineTickRoutesEveryGrantThroughCurrentlyOnlineEligibleSender(t *testi
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if sent := fixture.factory.sentCount() - before; sent != 100 {
 		t.Fatalf("actual first-attempt SENDs = %d, want one per 100 grants", sent)
 	}
@@ -250,6 +253,7 @@ func TestEngineExactOnePercentSampledPersonRoutesHaveOnlineRecipient(t *testing.
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("Advance at person route %d: %v", len(personRoutes), err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		waitForEngineCompletions(t, fixture.engine, fmt.Sprintf("person route %d", len(personRoutes)))
 		routes := fixture.factory.sentRoutes()
 		for _, route := range routes[seenRoutes:] {
@@ -381,6 +385,7 @@ func TestEngineSampledGroupRouteRequiresDistinctOnlineRecipient(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if snapshot := fixture.verifier.Snapshot(); snapshot.Sampled != 1 || snapshot.CorrelationCurrent != 1 {
 		t.Fatalf("eligible sampled group verification state = %+v", snapshot)
 	}
@@ -526,6 +531,7 @@ func TestEngineSampledCanaryFailsAfterRosterEligibilityWindow(t *testing.T) {
 	evidence := fixture.evidence.Snapshot()
 	if evidenceCountForClass(evidence, FailureClassHarness) != 1 || len(evidence.Classes) != 1 ||
 		evidence.Classes[0].Class != FailureClassHarness || len(evidence.Classes[0].First) != 1 ||
+		evidence.Classes[0].First[0].Code != FailureCode(44) ||
 		evidence.Classes[0].First[0].Value != uint64(canary.Group.MemberCount) {
 		t.Fatalf("sustained canary gap evidence = %+v", evidence)
 	}
@@ -537,6 +543,16 @@ func TestEngineSampledPersonRecipientDoesNotExpireBeforeCorrelationSettles(t *te
 		WorkCapacity: 64, InflightCapacity: 16, MaxWorkPerAdvance: 16,
 	})
 	fixture.factory.autoAck = true
+	readCycles := make(chan struct{}, 4)
+	fixture.factory.readCycles = readCycles
+	waitReadCycle := func() {
+		t.Helper()
+		select {
+		case <-readCycles:
+		case <-time.After(time.Second):
+			t.Fatal("sampled client did not complete its previous frame")
+		}
+	}
 	if err := fixture.engine.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -600,9 +616,15 @@ func TestEngineSampledPersonRecipientDoesNotExpireBeforeCorrelationSettles(t *te
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance(send): %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	waitForEngineCompletions(t, fixture.engine, "sampled person SENDACK")
 	if snapshot := fixture.verifier.Snapshot(); snapshot.Sampled != 1 || snapshot.CorrelationCurrent != 1 || snapshot.Acknowledged != 1 {
 		t.Fatalf("sampled correlation after SENDACK = %+v", snapshot)
+	}
+	// Join both initial reads and the sender's post-SENDACK read before
+	// advancing fake time; the next cycle will belong to the recipient's RECV.
+	for range 3 {
+		waitReadCycle()
 	}
 
 	recipient := routed.intent.Logical.Target
@@ -625,16 +647,12 @@ func TestEngineSampledPersonRecipientDoesNotExpireBeforeCorrelationSettles(t *te
 		t.Fatalf("recipient client %q is missing", recipient)
 	}
 	recipientClient.frames <- mustRecvPacket(t, fixture.traffic, routed.intent.Logical, 1, 1)
-	leaseOutstanding := true
-	for attempts := 0; attempts < 10_000; attempts++ {
-		fixture.pool.mu.RLock()
-		_, leaseOutstanding = fixture.pool.correlationLeases[routed.intent.Logical.ClientMsgNo]
-		fixture.pool.mu.RUnlock()
-		if fixture.verifier.Snapshot().CorrelationCurrent == 0 && !leaseOutstanding {
-			break
-		}
-		runtime.Gosched()
-	}
+	// Entering the next read proves verification and lease release completed;
+	// a fixed number of scheduler yields provides no completion guarantee.
+	waitReadCycle()
+	fixture.pool.mu.RLock()
+	_, leaseOutstanding := fixture.pool.correlationLeases[routed.intent.Logical.ClientMsgNo]
+	fixture.pool.mu.RUnlock()
 	if snapshot := fixture.verifier.Snapshot(); snapshot.CorrelationCurrent != 0 || snapshot.SampledDelivered != 1 || snapshot.Losses != 0 || leaseOutstanding {
 		t.Fatalf("sampled correlation after RECV = %+v", snapshot)
 	}
@@ -704,6 +722,7 @@ func TestEngineStopReleasesOutstandingSampledRecipientLease(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance(send): %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	waitForEngineCompletions(t, fixture.engine, "sampled person SENDACK")
 	if snapshot := fixture.verifier.Snapshot(); snapshot.CorrelationCurrent != 1 || snapshot.Acknowledged != 1 {
 		t.Fatalf("sampled correlation before Stop = %+v", snapshot)
@@ -1424,6 +1443,9 @@ func TestEngineStopAccountsForPendingMandatoryActivityWithoutPollutingDrainedSto
 				t.Fatalf("stopped mandatory activity accounting = %+v", snapshot)
 			}
 			assertUnderDeliveryEvidence(t, fixture.evidence.Snapshot(), wantHarness)
+			if wantHarness > 0 && !workerEvidenceHasCode(fixture.evidence.Snapshot(), FailureCode(46)) {
+				t.Fatal("pending-activity cleanup lost its distinct emitter code")
+			}
 			if test.terminal && evidenceCountForClass(fixture.evidence.Snapshot(), FailureClassReceive) != 1 {
 				t.Fatalf("terminal product evidence was lost or duplicated: %+v", fixture.evidence.Snapshot())
 			}
@@ -1795,6 +1817,7 @@ func TestEngineReturningCandidateColdRevisitUsesOldEdgeAndRevisitIdentityDomain(
 		if _, err := fixture.engine.Advance(due); err != nil {
 			t.Fatalf("revisit send Advance(%d): %v", tick, err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		routes := fixture.factory.sentRoutes()[before:]
 		for _, route := range routes {
 			marker, err := DecodePayloadMarker(route.packet.Payload)
@@ -2056,6 +2079,7 @@ func TestEngineDelayedCompletionUsesExactlyThreeStableRetries(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("attempt zero: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	for completed := uint8(0); completed < 3; completed++ {
 		attempt, err := fixture.retry.Attempt(intent.Logical, completed+1)
 		if err != nil {
@@ -2066,6 +2090,7 @@ func TestEngineDelayedCompletionUsesExactlyThreeStableRetries(t *testing.T) {
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("retry %d Advance: %v", completed+1, err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 	}
 	packets := fixture.factory.sentPackets()
 	if len(packets) != 4 {
@@ -2132,6 +2157,7 @@ func TestEngineSessionExpiryWaitsForAdmittedSendCompletion(t *testing.T) {
 	if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
 		t.Fatalf("Advance(send): %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	packets := fixture.factory.sentPackets()
 	if len(packets) != 1 {
 		t.Fatalf("sent packets = %d, want 1", len(packets))
@@ -2262,6 +2288,7 @@ func TestEngineSuccessfulFirstPersonSendCountsOneExactMetaCreateHashSlot(t *test
 	if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	packet := fixture.factory.sentPackets()[0]
 	ack := &frame.SendackPacket{
 		ClientSeq: packet.ClientSeq, ClientMsgNo: intent.Logical.ClientMsgNo,
@@ -2328,6 +2355,7 @@ func TestEngineSuccessfulFirstGroupSendCountsOneExactMetaCreateHashSlot(t *testi
 		if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
 			t.Fatalf("Advance(%d): %v", ordinal, err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		packets := fixture.factory.sentPackets()
 		packet := packets[len(packets)-1]
 		ack := &frame.SendackPacket{
@@ -2377,6 +2405,7 @@ func TestEngineNonRetriableSendackFailsWithoutRetry(t *testing.T) {
 	if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	ack := &frame.SendackPacket{
 		ClientSeq:   fixture.factory.sentPackets()[0].ClientSeq,
 		ClientMsgNo: intent.Logical.ClientMsgNo, ReasonCode: frame.ReasonAuthFail,
@@ -2417,11 +2446,13 @@ func TestEngineLateSuccessfulSendackCancelsScheduledRetry(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("initial Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	now = now.Add(20 * time.Millisecond)
 	fixture.clock.Set(now)
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("timeout Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if snapshot, _ := fixture.engine.Snapshot(); snapshot.RetryQueueDepth != 1 {
 		t.Fatalf("retry queue before late ACK = %+v", snapshot)
 	}
@@ -2463,6 +2494,7 @@ func TestEngineRetryExhaustionClassifiesAttemptTimeout(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("initial Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 
 	for attempt := uint8(0); attempt <= uint8(len(fixedRetryBases)); attempt++ {
 		now = now.Add(time.Second)
@@ -2481,6 +2513,7 @@ func TestEngineRetryExhaustionClassifiesAttemptTimeout(t *testing.T) {
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("retry %d Advance: %v", attempt+1, err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 	}
 
 	snapshot := fixture.verifier.Snapshot()
@@ -2513,6 +2546,7 @@ func TestEngineRetryExhaustionFromLocalAdmissionIsHarnessInvalid(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("initial Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 
 	for attempt := uint8(1); attempt <= uint8(len(fixedRetryBases)); attempt++ {
 		retry, err := fixture.retry.Attempt(intent.Logical, attempt)
@@ -2522,7 +2556,11 @@ func TestEngineRetryExhaustionFromLocalAdmissionIsHarnessInvalid(t *testing.T) {
 		now = now.Add(retry.Delay)
 		fixture.clock.Set(now)
 		_, advanceErr := fixture.engine.Advance(now)
+		waitForEngineAdmissions(t, fixture.engine)
 		if attempt == uint8(len(fixedRetryBases)) {
+			// The terminal SDK result rejoins asynchronously. Observe it on
+			// the next turn without changing the original attempt clock.
+			_, advanceErr = fixture.engine.Advance(now)
 			assertRuntimeFailure(t, advanceErr, RuntimeFailureCode("transport_admission_saturated"))
 			break
 		}
@@ -2571,6 +2609,7 @@ func TestEngineNonTerminalAsyncSendErrorSchedulesOwnedRetryWithoutDisconnect(t *
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	client := fixture.factory.clients()[0]
 	clientSeq := fixture.factory.sentPackets()[0].ClientSeq
 	client.readErrors <- &engineFakeReadError{kind: wkproto.ReadErrorNonTerminal, clientSeq: clientSeq, clientMsgNo: intent.Logical.ClientMsgNo}
@@ -2615,11 +2654,13 @@ func TestEngineOverlappingAttemptsKeepCurrentOwnershipAndAcceptEitherSuccess(t *
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("attempt zero Advance: %v", err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		now = now.Add(time.Millisecond)
 		fixture.clock.Set(now)
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("attempt zero timeout Advance: %v", err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		retry, err := fixture.retry.Attempt(intent.Logical, 1)
 		if err != nil {
 			t.Fatalf("retry Attempt: %v", err)
@@ -2629,6 +2670,7 @@ func TestEngineOverlappingAttemptsKeepCurrentOwnershipAndAcceptEitherSuccess(t *
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("attempt one Advance: %v", err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		packets := fixture.factory.sentPackets()
 		if len(packets) != 2 || packets[0].ClientSeq == packets[1].ClientSeq || packets[0].ClientMsgNo != packets[1].ClientMsgNo {
 			t.Fatalf("overlapping packets = %+v", packets)
@@ -2766,6 +2808,7 @@ func TestEngineQueueAndCPUSaturationAreHarnessInvalid(t *testing.T) {
 	}
 	_, err := fixture.engine.Advance(now)
 	assertRuntimeFailure(t, err, RuntimeFailureEngineCPUSaturated)
+	waitForEngineAdmissions(t, fixture.engine)
 	snapshot, err := fixture.engine.Snapshot()
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -2830,6 +2873,7 @@ func TestEngineColdCreateDoesNotRetryAtHotDeadline(t *testing.T) {
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("initial Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if got := fixture.factory.sentCount(); got != 1 {
 		t.Fatalf("initial attempts = %d, want 1", got)
 	}
@@ -2839,6 +2883,7 @@ func TestEngineColdCreateDoesNotRetryAtHotDeadline(t *testing.T) {
 	if _, err := fixture.engine.Advance(hotDeadline); err != nil {
 		t.Fatalf("hot-deadline Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if snapshot, _ := fixture.engine.Snapshot(); snapshot.RetryQueueDepth != 0 || snapshot.RetryAttempts != 0 {
 		t.Fatalf("cold create retried at hot deadline: %+v", snapshot)
 	}
@@ -2848,6 +2893,7 @@ func TestEngineColdCreateDoesNotRetryAtHotDeadline(t *testing.T) {
 	if _, err := fixture.engine.Advance(coldDeadline); err != nil {
 		t.Fatalf("cold-deadline Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if snapshot, _ := fixture.engine.Snapshot(); snapshot.RetryQueueDepth != 1 || snapshot.RetryAttempts != 0 {
 		t.Fatalf("cold timeout did not schedule its bounded retry: %+v", snapshot)
 	}
@@ -2935,6 +2981,7 @@ func TestEngineGenerationScopesRealPrimaryLifecycleGroupAndCanaryIdentities(t *t
 		if _, err := fixture.engine.Advance(now); err != nil {
 			t.Fatalf("Advance: %v", err)
 		}
+		waitForEngineAdmissions(t, fixture.engine)
 		packets := fixture.factory.sentPackets()[before:]
 		if len(packets) != 101 {
 			t.Fatalf("primary+canary packets = %d, want 101", len(packets))
@@ -3807,6 +3854,7 @@ func TestEngineApplyGrantCanceledBeforeAdmissionDoesNotMutateAndRetryAppliesOnce
 	if err != nil || !retried.Admitted || retried.Snapshot.Released != 10 {
 		t.Fatalf("retried grant = %+v, %v; want admitted release 10", retried, err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if got := fixture.engine.generator.Snapshot().PrimaryReleased - beforeGenerator.PrimaryReleased; got != 10 {
 		t.Fatalf("retried grant generated primary delta %d, want exactly 10", got)
 	}
@@ -3827,6 +3875,23 @@ func TestEngineApplyGrantCanceledBeforeAdmissionDoesNotMutateAndRetryAppliesOnce
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance second grant: %v", err)
 	}
+	if got := fixture.factory.sentCount() - secondSentBefore; got != 0 {
+		t.Fatalf("second grant dispatched %d future SENDs at its admission instant", got)
+	}
+	// Subsequent grants keep their exact budget while their seeded arrivals
+	// span the next second; stop before the first unacknowledged grant times out.
+	for offset := 10 * time.Millisecond; offset < time.Second; offset += 10 * time.Millisecond {
+		fixture.clock.Set(now.Add(offset))
+		if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
+			t.Fatalf("Advance paced second grant: %v", err)
+		}
+		waitForEngineAdmissions(t, fixture.engine)
+	}
+	fixture.clock.Set(now.Add(time.Second - time.Nanosecond))
+	if _, err := fixture.engine.Advance(fixture.clock.Now()); err != nil {
+		t.Fatalf("Advance final paced arrival: %v", err)
+	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if got := fixture.factory.sentCount() - secondSentBefore; got != 10 {
 		t.Fatalf("second grant async drain sent %d messages, want 10", got)
 	}
@@ -3871,15 +3936,16 @@ func TestEngineStopJoinsTickWaitingOnPriorGenerationTimeBoundary(t *testing.T) {
 		_ = fixture.engine.Stop()
 	}()
 	tickAt := fixture.clock.Now().Add(time.Minute)
-	tickStarted := make(chan struct{})
+	tickStarted := make(chan string, 1)
 	tickDone := make(chan error, 1)
 	go func() {
-		close(tickStarted)
+		tickStarted <- engineTestCurrentGoroutineHeader()
 		_, tickErr := fixture.engine.Tick(tickAt, fixture.demand(0))
 		tickDone <- tickErr
 	}()
-	<-tickStarted
-	runtime.Gosched()
+	// Starting a goroutine does not prove Tick has enrolled in tickOps. Observe
+	// this exact Tick blocked on stepMu before Stop fences further admission.
+	waitEngineTestTickOnStepMu(t, <-tickStarted)
 
 	stopDone := make(chan error, 1)
 	go func() { stopDone <- fixture.engine.Stop() }()
@@ -4441,6 +4507,7 @@ func TestEngineStepStartsLoginsConcurrentlyWithoutBlockingTrafficAndStopJoinsThe
 		_ = fixture.engine.Stop()
 		t.Fatal("Step blocked on the first login instead of advancing traffic")
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	if stepResult.Advanced != 1 || fixture.factory.sentCount() != 1 {
 		close(connectRelease)
 		_ = fixture.engine.Stop()
@@ -4772,6 +4839,14 @@ func TestEngineWorkerSchedulersPartitionFormalOnlineTargetAndUIDs(t *testing.T) 
 }
 
 func TestEngineFormalWorkerAcceptsFirstCoordinatorGrantAfterBootstrap(t *testing.T) {
+	for _, autoAck := range []bool{true, false} {
+		t.Run(fmt.Sprintf("auto-ack-%t", autoAck), func(t *testing.T) {
+			testEngineFormalFirstCoordinatorGrant(t, autoAck)
+		})
+	}
+}
+
+func testEngineFormalFirstCoordinatorGrant(t *testing.T, autoAck bool) {
 	const workerCount = uint64(3)
 	config := FormalConfig()
 	for workerID := uint64(0); workerID < workerCount; workerID++ {
@@ -4788,8 +4863,9 @@ func TestEngineFormalWorkerAcceptsFirstCoordinatorGrantAfterBootstrap(t *testing
 				CommandCapacity: limits.command, WorkCapacity: limits.work,
 				InflightCapacity: limits.inflight, MaxWorkPerAdvance: limits.maxWork,
 				StartingCapacity: limits.starting,
+				VerifierConfig:   &VerifierConfig{PendingCapacity: limits.pending, SequenceCapacity: limits.sequence, CorrelationCapacity: limits.correlation, CorrelationDeadline: time.Minute},
 			})
-			fixture.factory.autoAck = true
+			fixture.factory.autoAck = autoAck
 			if err := fixture.engine.Start(context.Background()); err != nil {
 				t.Fatalf("Start: %v", err)
 			}
@@ -4858,6 +4934,7 @@ func TestEngineFormalWorkerAcceptsFirstCoordinatorGrantAfterBootstrap(t *testing
 				snapshot, snapshotErr := fixture.engine.Snapshot()
 				t.Fatalf("first formal ApplyGrant = %+v, %v; bootstrap_errors=%d limits=%+v snapshot=%+v error=%v", result, err, bootstrapErrors, limits, snapshot, snapshotErr)
 			}
+			waitForEngineAdmissions(t, fixture.engine)
 			routes := fixture.factory.sentRoutes()[beforeRoutes:]
 			senders := make(map[string]struct{}, len(routes))
 			for _, route := range routes {
@@ -6492,6 +6569,9 @@ func TestEngineDeferredSampledGroupFailsAfterEligibilityWindow(t *testing.T) {
 		t.Fatalf("expired deferred group snapshot = %+v", snapshot)
 	}
 	assertUnderDeliveryEvidence(t, fixture.evidence.Snapshot(), 1)
+	if !workerEvidenceHasCode(fixture.evidence.Snapshot(), FailureCode(43)) {
+		t.Fatal("deferred group eligibility lost its distinct emitter code")
+	}
 }
 
 func TestEngineLocalThreeNodeTwoThousandQPSFirstGrantUsesDistinctSenders(t *testing.T) {
@@ -6509,6 +6589,7 @@ func TestEngineLocalThreeNodeTwoThousandQPSFirstGrantUsesDistinctSenders(t *test
 				},
 				WorkCapacity: 32_768, InflightCapacity: 4_096, MaxWorkPerAdvance: 32_768,
 				StartingCapacity: 256,
+				VerifierConfig:   &VerifierConfig{PendingCapacity: 4_096, SequenceCapacity: 4_096, CorrelationCapacity: 512, CorrelationDeadline: time.Minute},
 			})
 			fixture.factory.autoAck = true
 			if err := fixture.engine.Start(context.Background()); err != nil {
@@ -6551,6 +6632,7 @@ func TestEngineLocalThreeNodeTwoThousandQPSFirstGrantUsesDistinctSenders(t *test
 			if err != nil || !grant.Admitted || grant.Snapshot.Released != rate.Released[workerID] {
 				t.Fatalf("ApplyGrant release %d = %+v, %v", rate.Released[workerID], grant, err)
 			}
+			waitForEngineAdmissions(t, fixture.engine)
 			routes := fixture.factory.sentRoutes()[before:]
 			senders := make(map[string]struct{}, len(routes))
 			personSenders := make(map[string]struct{}, len(routes))
@@ -6889,6 +6971,7 @@ func TestEngineFormalTickRoutesTwoThousandGrantsToOnlineEligibleSenders(t *testi
 	if _, err := fixture.engine.Advance(now); err != nil {
 		t.Fatalf("Advance: %v", err)
 	}
+	waitForEngineAdmissions(t, fixture.engine)
 	routes := fixture.factory.sentRoutes()[before:]
 	if len(routes) != 2_000 {
 		t.Fatalf("first-attempt routes = %d, want 2000", len(routes))
@@ -6953,13 +7036,30 @@ func waitForEngineCompletions(t testing.TB, engine *Engine, stage string) Engine
 		if err != nil {
 			t.Fatalf("%s Snapshot: %v", stage, err)
 		}
-		if snapshot.InflightCurrent == 0 && snapshot.RetryQueueDepth == 0 {
+		if snapshot.InflightCurrent == 0 && snapshot.RetryQueueDepth == 0 && snapshot.AdmissionPending == 0 {
 			return snapshot
 		}
 		runtime.Gosched()
 	}
 	t.Fatalf("%s completions did not settle: %+v", stage, snapshot)
 	return snapshot
+}
+
+// waitForEngineAdmissions observes the public local-submission boundary before
+// a fake-clock test advances time. It deliberately does not wait for an ACK.
+func waitForEngineAdmissions(t testing.TB, engine *Engine) {
+	t.Helper()
+	for range 10_000 {
+		snapshot, err := engine.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapshot.AdmissionPending == 0 {
+			return
+		}
+		runtime.Gosched()
+	}
+	t.Fatal("local admissions did not settle")
 }
 
 func approveCurrentColdRevisit(t *testing.T, engine *Engine, identity string) (bool, error) {
@@ -7005,7 +7105,7 @@ func assertUnderDeliveryEvidence(t *testing.T, snapshot EvidenceSnapshot, want u
 		if class.Class != FailureClassHarness {
 			continue
 		}
-		if len(class.First) == 0 || class.First[0].Code != FailureCodeOfferedLoadUnderDelivery {
+		if len(class.First) == 0 || !feedbackUnderDeliveryCode(class.First[0].Code) {
 			t.Fatalf("under-delivery evidence code = %+v, want %d", class.First, FailureCodeOfferedLoadUnderDelivery)
 		}
 		return
@@ -7014,12 +7114,17 @@ func assertUnderDeliveryEvidence(t *testing.T, snapshot EvidenceSnapshot, want u
 }
 
 type engineTestLimits struct {
+	// ClientFactory supplies a transport adapter at the public SessionPool seam.
+	ClientFactory SessionClientFactory
+	// VerifierConfig aligns large-grant fixtures with the bounded worker verifier.
+	VerifierConfig            *VerifierConfig
 	Formal                    bool
 	IdentityRunID             string
 	IdentitySeed              uint64
 	CommandCapacity           int
 	WorkCapacity              int
 	InflightCapacity          int
+	RetryCapacity             int
 	MaxWorkPerAdvance         int
 	AttemptTimeout            time.Duration
 	ColdAttemptTimeout        time.Duration
@@ -7119,20 +7224,28 @@ func newEngineTestFixture(t testing.TB, limits engineTestLimits) engineTestFixtu
 	if err != nil {
 		t.Fatalf("NewEvidenceRecorder: %v", err)
 	}
-	verifier, err := NewVerifier(traffic, VerifierConfig{
+	verifierConfig := VerifierConfig{
 		PendingCapacity: 512, SequenceCapacity: 512, CorrelationCapacity: 512, CorrelationDeadline: time.Minute,
-	}, evidence)
+	}
+	if limits.VerifierConfig != nil {
+		verifierConfig = *limits.VerifierConfig
+	}
+	verifier, err := NewVerifier(traffic, verifierConfig, evidence)
 	if err != nil {
 		t.Fatalf("NewVerifier: %v", err)
 	}
 	clock := &sessionFakeClock{now: time.Unix(1_700_000_000, 0)}
 	factory := &engineFakeFactory{}
+	var clientFactory SessionClientFactory = factory
+	if limits.ClientFactory != nil {
+		clientFactory = limits.ClientFactory
+	}
 	startingCapacity := limits.StartingCapacity
 	if startingCapacity == 0 {
 		startingCapacity = 128
 	}
 	pool, err := NewSessionPool(SessionPoolConfig{
-		Identity: identity, Schedule: schedule, Catalog: catalog, Factory: factory, Syncer: engineSyncer{},
+		Identity: identity, Schedule: schedule, Catalog: catalog, Factory: clientFactory, Syncer: engineSyncer{},
 		Verifier: verifier, Clock: clock, DeviceID: "engine-test", StartingCapacity: startingCapacity,
 	})
 	if err != nil {
@@ -7173,11 +7286,15 @@ func newEngineTestFixture(t testing.TB, limits engineTestLimits) engineTestFixtu
 	if inflightCapacity == 0 {
 		inflightCapacity = 64
 	}
+	retryCapacity := limits.RetryCapacity
+	if retryCapacity == 0 {
+		retryCapacity = 64
+	}
 	engine, err := NewEngine(EngineConfig{
 		Clock: clock, Sessions: pool, Schedule: schedule, Graph: graph, Traffic: traffic,
 		Generator: generator, Retry: retry, Verifier: verifier, Evidence: evidence,
 		WorkerID: limits.WorkerID, WorkerCount: workerCount,
-		CommandCapacity: commandCapacity, WorkCapacity: workCapacity, RetryCapacity: 64,
+		CommandCapacity: commandCapacity, WorkCapacity: workCapacity, RetryCapacity: retryCapacity,
 		InflightCapacity: inflightCapacity, MaxWorkPerAdvance: maxWork, AttemptTimeout: attemptTimeout,
 		ColdAttemptTimeout:        coldAttemptTimeout,
 		ActivityEligibilityWindow: activityEligibilityWindow,

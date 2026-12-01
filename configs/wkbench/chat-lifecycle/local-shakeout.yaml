@@ -8,14 +8,14 @@ workload:
   online_users: 2500
   bootstrap_logins_per_second: 200
   new_users_per_day: 250000
-  send_rate_per_second: 100
+  send_rate_per_second: 500
   traffic: {person_percent: 90, group_percent: 10}
   hot_set: {person_channels: 2000, group_channels: 500}
   topology: {logical_slot_groups: 12, hash_slots: 256, slot_replicas: 3, channel_replicas: 3}
   runtime_sampling: {every: 1m, size: 12}
   sync: {completed_coverage: 0, max_conversations: 500}
   burst_credit: 2s
-  max_global_burst: 200
+  max_global_burst: 1000
   max_channels_per_node: 50000
   login: {new_percent: 80, returning_percent: 20}
   sessions:
@@ -79,7 +79,13 @@ thresholds:
     overall_first_attempt_failure: {max_failures: 1, per_attempts: 10000, operator: "<"}
     any_minute_first_attempt_failure: {max_failures: 1, per_attempts: 1000, operator: "<="}
   latency:
+    # For a custom local shakeout, replace hot_sendack.p99 with p95: 600ms.
+    # Keep p999: 1s and hot_attempt_timeout: 2s; cold/sync and formal gates stay P99.
     hot_sendack: {p99: 400ms, p999: 1s}
+    # Per-hot-attempt wait (including retries), independent of percentile SLOs.
+    # Optional only with the local paired hot/sync P95 policy: first_attempt_timeout: 5s.
+    # It changes original SEND waits in every phase; hot/cold retry waits stay unchanged.
+    hot_attempt_timeout: 2s
     cold: {p99: 2s, p999: 5s}
     sync: {p99: 1s, p999: 3s}
     single_anomaly: 10s
@@ -101,7 +107,7 @@ thresholds:
     max_hot_replica_lag_entries: 64
     leader_imbalance_percent: 20
     leader_imbalance_for: 10m
-  timeline: {warmup: 10m, checkpoint: 20m, final: 30m}
+  timeline: {latency_warmup: 10m, warmup: 10m, checkpoint: 20m, final: 30m}
 capacity:
   aged_checkpoint: {reference: "", completed: false, passed: false, duration: 0s}
   start_rate_per_second: 2000

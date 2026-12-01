@@ -35,11 +35,14 @@ SEND hooks, directory writes or append; delayed publications must authorize agai
 
 1. `SendBatchEach` uses an allocation-tight single-item path at cardinality one;
    larger batches coalesce equivalent raw permission reads. Both evaluate the
-   same legacy policy, establish each accepted person directory once, run hooks
+   same legacy policy, wait for each ordinary persistent person directory's
+   generation-fenced Ready proof plus its coherent runtime authority, run hooks
    in original order, and copy aligned `channelappend` results to original
-   indexes. Each session submits its contiguous directory-ready prefix in input
-   order; a cold head fences later items. Independent Channel completions may
-   arrive out of order, while final publication follows the session chain.
+   indexes. Each group submits its contiguous directory-ready prefix and publishes results in order. A cold head fences its group.
+   Product Gateway SEND groups by session and canonical Channel. Callers without
+   a Channel order key use session grouping.
+   Scalar/batched hot sends reuse the current permission Ready fact without a cross-request cache or extra directory RPC.
+   NoPersist, SyncOnce and request-scoped sends keep their existing paths.
    Optional `SubmitBatchEach` joins the same preparation, then transfers append
    completion to an injected bounded admission owner. Admission progress never
    reads completion state; serialized publication and deadline cleanup join both
@@ -77,7 +80,22 @@ SEND hooks, directory writes or append; delayed publications must authorize agai
   enrichment, and observer data are bounded. No identity enters metric labels.
   Submitter deadline errors preserve the original cause while attaching only
   permission, pre-append, submitter, and pre-submit-budget timings for the
-  entry adapter's single existing diagnostic record.
+  entry adapter's single existing diagnostic record. When supplied by the
+  admission owner, copied per-job queue (Channel dependency and ready-worker),
+  sender and pre-callback durations accompany that record. Single-item Router
+  phases may separately describe resolution, admission and local/remote
+  completion across retries; absent observations remain explicitly unavailable.
+  Permission admission errors may also carry an identity-free value snapshot
+  of rejected reservation reasons and occupancy; wrappers preserve original
+  error text and identities, and missing observations remain absent.
+  Optional SEND tracing retains an original result-ready clock until its
+  ordered emit attempt. This wait includes publication-mutex contention,
+  excludes the emit callback, and changes no result, context or deadline.
+  Independently enabled invocation summaries borrow existing permission and
+  pre-append clocks through original context tokens. These are shared batch/lane
+  intervals, not exclusive per-item CPU; absent measurements remain unknown.
+  Shared raw-read contexts carry at most64 original value tokens for passive
+  permission RPC linkage, without borrowing member cancellation or Trace parents.
 - Terminal source-Channel checks are authoritative and bypass stale permission
   cache state.
 - Page preparation never rewrites a caller start sequence to enforce visibility;

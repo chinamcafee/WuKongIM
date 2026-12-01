@@ -28,6 +28,9 @@ type Dialer interface {
 
 // Config controls one WKProto client session.
 type Config struct {
+	// EnableAttemptLinkDiagnostics retains the fixed anonymous actual CONNECT
+	// tuple after successful session publication. False retains no success digest.
+	EnableAttemptLinkDiagnostics bool
 	// Addr is the target WKProto TCP address.
 	Addr string
 	// Token is the default CONNECT token when ConnectOptions omits one.
@@ -48,7 +51,8 @@ type Config struct {
 	BatchMaxBytes int
 	// BatchMaxWait bounds the time spent collecting nearby SEND frames.
 	BatchMaxWait time.Duration
-	// ReadBufferSize is the socket read buffer size used by the reader loop.
+	// ReadBufferSize is the initial owned socket read buffer size. Incomplete
+	// frames grow on demand; small suffixes return to this base after decoding.
 	ReadBufferSize int
 	// InboundFrameBufferSize is the inbound RECV queue size before socket backpressure.
 	InboundFrameBufferSize int

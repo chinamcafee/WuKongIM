@@ -81,6 +81,15 @@ type routeAuthorityReadView struct {
 
 // Node is the cluster lifecycle root and public runtime facade.
 type Node struct {
+	// presenceBoot is equality-only process identity; ordering comes from committed G.
+	presenceBoot uint64
+	// presenceProbeMu bounds unjoined endpoint probes to one owned client.
+	presenceProbeMu      sync.Mutex
+	presenceProbePending *clusternet.TransportClient
+	presenceProtocol     atomic.Uint32
+	presenceRead         atomic.Pointer[presenceReadView]
+	// presenceRetired survives local publication changes; no old G reopens after a claim attempt.
+	presenceRetired  atomic.Pointer[presenceRetiredView]
 	cfg              Config
 	resources        []lifecycle.NamedResource
 	control          control.Controller
@@ -212,8 +221,11 @@ type Node struct {
 	healthReportWG   sync.WaitGroup
 	slotLeaderCancel context.CancelFunc
 	slotLeaderWG     sync.WaitGroup
-	started          atomic.Bool
-	stopping         atomic.Bool
+	// channelPromiseProbeState owns the paced authority-promise activation loop
+	// and the private probe client used for unjoined endpoints.
+	channelPromiseProbeState
+	started  atomic.Bool
+	stopping atomic.Bool
 	// maintenanceAdmissionMu linearizes restore maintenance transitions with
 	// ordinary Slot proposal enqueue, including forwarded requests.
 	maintenanceAdmissionMu sync.RWMutex
@@ -249,6 +261,11 @@ func New(cfg Config, opts ...Option) (*Node, error) {
 		return nil, err
 	}
 	node := &Node{cfg: cfg, router: routing.NewRouter(), discovery: clusternet.NewDiscovery(), snapshot: Snapshot{NodeID: cfg.NodeID}, channelDataPlaneLease: newChannelDataPlaneLeaseGuard(time.Now, cfg.HealthReport.TTL), messageEventStreamCache: newMessageEventStreamCache(0), messageEventFinishCoalescer: newMessageEventFinishCoalescer(defaultMessageEventFinishCoalesceWindow)}
+	boot, err := newPresenceBoot()
+	if err != nil {
+		return nil, err
+	}
+	node.presenceBoot = boot
 	for _, opt := range opts {
 		if opt != nil {
 			opt(node)
@@ -520,7 +537,8 @@ func (n *Node) RegisterRPC(serviceID uint8, handler NodeRPCHandler) {
 	if n == nil || serviceID == 0 || handler == nil {
 		return
 	}
-	wrapped := clusternet.HandlerFunc(handler.HandleRPC)
+	// Preserve optional trusted request policies carried by the handler's type.
+	var wrapped clusternet.Handler = handler
 	n.mu.Lock()
 	if n.pendingRPCHandlers == nil {
 		n.pendingRPCHandlers = make(map[uint8]clusternet.Handler)

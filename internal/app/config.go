@@ -186,6 +186,7 @@ type BenchConfig struct {
 // TopConfig controls the node-local top snapshot collector and read-only HTTP API.
 type TopConfig struct {
 	// APIEnabled exposes the read-only /top/v1/snapshot operations endpoint.
+	// When false, metrics may still sample resource/storage gauges without Top history.
 	APIEnabled bool
 	// CollectInterval controls how frequently the top collector samples local runtime state.
 	CollectInterval time.Duration
@@ -245,6 +246,13 @@ func (c *ObservabilityConfig) SetDiagnosticsExplicitFlags(enabledSet, sampleRate
 type DiagnosticsConfig struct {
 	// Enabled turns local diagnostics event capture on or off.
 	Enabled bool
+	// RPCSampleEvery selects one in N outbound RPCs for bounded request-local
+	// timing and permits inbound negotiated timing while diagnostics is enabled.
+	// Zero disables RPC timing without changing ordinary metric sampling.
+	RPCSampleEvery uint32
+	// AttemptLinkEnable allocates independent bounded Gateway invocation summaries.
+	// It defaults to false, requires diagnostics enabled, and adds diagnostic CPU/memory work.
+	AttemptLinkEnable bool
 	// BufferSize is the maximum number of diagnostics events retained in memory.
 	BufferSize int
 	// SampleRate is the baseline keep probability for successful diagnostics events.
@@ -1054,6 +1062,9 @@ func validatePluginConfig(cfg PluginConfig) error {
 }
 
 func validateObservabilityConfig(cfg ObservabilityConfig) error {
+	if cfg.Diagnostics.AttemptLinkEnable && !cfg.Diagnostics.Enabled {
+		return fmt.Errorf("%w: attempt-link diagnostics require diagnostics enabled", ErrInvalidConfig)
+	}
 	if cfg.Prometheus.RetentionTime < 0 {
 		return fmt.Errorf("%w: prometheus retention time must be non-negative", ErrInvalidConfig)
 	}

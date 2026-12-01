@@ -23,6 +23,10 @@ type Options struct {
 	// Observer receives low-cardinality scheduler pressure observations.
 	// The same observer can implement ApplyPipelineObserver for async apply queue observations.
 	Observer SchedulerObserver
+	// ReadBarrierTracing enables fixed local phase bookkeeping for sampled RPC
+	// contexts. It is immutable for the Runtime lifetime; false keeps Ready
+	// processing free of optional timing clocks, locks and registry scans.
+	ReadBarrierTracing bool
 	// Goroutines is the optional goroutine registry for lifecycle tracking.
 	Goroutines *goroutine.Registry
 }
@@ -305,8 +309,9 @@ type CapturedHashSlotSnapshot struct {
 }
 
 // BatchStateMachine extends StateMachine with batched apply support.
-// When implemented, processReady will collect contiguous normal entries
-// and apply them in a single call, amortizing fsync cost.
+// When implemented, contiguous normal entries can share one durable call.
+// The async pipeline may combine up to four already-queued Ready records of
+// one generation and term; later arrivals never extend the running batch.
 type BatchStateMachine interface {
 	StateMachine
 	ApplyBatch(ctx context.Context, cmds []Command) ([][]byte, error)

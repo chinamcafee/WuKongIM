@@ -9,6 +9,7 @@ import (
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
+	"github.com/WuKongIM/WuKongIM/pkg/observability/rpctrace"
 	"github.com/WuKongIM/WuKongIM/pkg/workqueue"
 )
 
@@ -74,6 +75,9 @@ type RuntimeConfig struct {
 
 	MaxChannels         int
 	MaxRetainedCommands int
+	// PromiseActive reports committed one-way Controller activation of
+	// authority promises; see quorumLogConfig.PromiseActive. Nil keeps barriers.
+	PromiseActive func() bool
 }
 
 // Runtime owns all bounded local durability, peer exchange, recovery, and
@@ -87,12 +91,19 @@ type Runtime struct {
 
 	localPool *workqueue.BoundedBatchPool[localDurabilityItem]
 	peerPool  *workqueue.BoundedPool[func()]
-	repairs   *runtimeRepairOwner
-	peers     *peerBatcher
+	// callbackPool owns terminal execution independently from peer network I/O.
+	callbackPool *workqueue.BoundedPool[func()]
+	repairs      *runtimeRepairOwner
+	peers        *peerBatcher
 	// deferredFlushDone joins the one runtime-scoped trailing-follower timer.
 	deferredFlushDone chan struct{}
 
 	closeTimeout time.Duration
+	// cleanupDone publishes the one cleanup owner's final result; caller
+	// deadlines only stop waiting and cannot cancel accepted durability owners.
+	cleanupDone  chan struct{}
+	cleanupRetry time.Duration
+	goroutines   *goruntimeregistry.Registry
 	closed       atomic.Bool
 	closeOnce    sync.Once
 	closeErr     error
@@ -102,6 +113,10 @@ type localDurabilityItem struct {
 	proposal    durableProposal
 	complete    func(durabilityCompletion)
 	submittedAt time.Time
+	// Observation follows only this admitted proposal, never its caller context.
+	observation rpctrace.AppendPhaseObserver
+	queuePhase  rpctrace.AppendPhaseEnd
+	syncPhase   rpctrace.AppendPhaseEnd
 }
 
 type runtimeLocalDurability struct {
@@ -160,11 +175,15 @@ type runtimeRepairAuthority struct {
 	channelID ch.ChannelID
 	id        AuthorityID
 	replicas  []ch.NodeID
+	// released retires resident ownership only after admitted peer callbacks
+	// and follower repairs have completed; neither can lose its authority early.
+	released bool
 }
 
 type followerRepairAuthorityOwner interface {
 	RecordFollowerRepair(followerRepair)
 	InstallAuthority(Authority)
+	ReleaseAuthority(ch.ChannelKey, AuthorityID)
 }
 
 // NewRuntime creates the complete bounded durable replication owner for one
@@ -184,7 +203,10 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		return nil, ch.ErrInvalidConfig
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	runtime := &Runtime{ctx: ctx, cancel: cancel, closeTimeout: cfg.CloseTimeout}
+	runtime := &Runtime{
+		ctx: ctx, cancel: cancel, closeTimeout: cfg.CloseTimeout,
+		cleanupDone: make(chan struct{}), cleanupRetry: cfg.TrailingFlushInterval, goroutines: cfg.Goroutines,
+	}
 
 	peerPool, err := workqueue.NewBoundedPool(workqueue.BoundedPoolConfig{
 		Name: "channel_quorum_peer", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
@@ -198,10 +220,25 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		return nil, err
 	}
 	runtime.peerPool = peerPool
+	callbackPool, err := workqueue.NewBoundedPool(workqueue.BoundedPoolConfig{
+		Name: "channel_quorum_callback", Goroutines: cfg.Goroutines, Task: goruntimeregistry.TaskChannelQuorumOwner,
+		Workers: cfg.PeerWorkers, QueueSize: cfg.QueueItems, ReleaseTimeout: cfg.CloseTimeout,
+	}, func(_ context.Context, task func()) error {
+		task()
+		return nil
+	})
+	if err != nil {
+		cancel()
+		_ = peerPool.Close(context.Background())
+		return nil, err
+	}
+	runtime.callbackPool = callbackPool
 	executor := runtimePeerExecutor{pool: peerPool}
 	stageObserver := newSampledStageObserver(cfg.Observer, defaultRuntimeStageSampleEvery)
 	peers, err := newPeerBatcher(peerBatcherConfig{
 		Link: cfg.Link, Executor: executor, OwnerContext: ctx, ExchangeTimeout: cfg.ExchangeTimeout, Observer: stageObserver,
+		CallbackExecutor: runtimePeerExecutor{pool: callbackPool}, CallbackWorkers: cfg.PeerWorkers,
+		OnChannelIdle:   func(key ch.ChannelKey) { runtime.repairs.retireReleasedAuthority(key) },
 		MaxTargetFlight: cfg.PeerTargetFlight,
 		MaxBatchItems:   cfg.BatchItems,
 		MaxBatchBytes:   cfg.BatchBytes,
@@ -210,6 +247,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
@@ -221,6 +259,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	})
 	if err != nil {
 		cancel()
+		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
@@ -235,6 +274,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		},
 		CancelAcceptedOnClose: true,
 		CancelAccepted: func(item localDurabilityItem, err error) {
+			item.queuePhase.End(rpctrace.ResultFor(err))
 			item.complete(durabilityCompletion{outcome: ch.AppendOutcomeDefinitelyNotWritten, err: err})
 		},
 		CancelRunningOnClose: true,
@@ -242,6 +282,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 	if err != nil {
 		cancel()
 		_ = repairs.Close(context.Background())
+		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
@@ -264,11 +305,13 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		RecoveryTimeout:   cfg.RecoveryTimeout, RecoveryPageBytes: cfg.RecoveryPageBytes,
 		MaxChannels: cfg.MaxChannels, MaxVoters: cfg.MaxVoters, MaxProposalRecords: cfg.BatchItems,
 		MaxProposalBytes: cfg.BatchBytes, MaxRetainedCommands: cfg.MaxRetainedCommands,
+		PromiseActive: cfg.PromiseActive,
 	})
 	if err != nil {
 		cancel()
 		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
+		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
@@ -279,6 +322,7 @@ func NewRuntime(cfg RuntimeConfig) (*Runtime, error) {
 		cancel()
 		_ = localPool.Close(context.Background())
 		_ = repairs.Close(context.Background())
+		_ = callbackPool.Close(context.Background())
 		_ = peerPool.Close(context.Background())
 		return nil, err
 	}
@@ -376,7 +420,8 @@ func (r *Runtime) ExchangeServer() *ExchangeServer {
 	return r.server
 }
 
-// Close permanently closes admission and joins all accepted work.
+// Close closes admission once and joins the same cleanup owner on every call.
+// A caller deadline does not revoke accepted I/O or terminal callback ownership.
 func (r *Runtime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -387,29 +432,78 @@ func (r *Runtime) Close(ctx context.Context) error {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
 		if r.peers != nil {
+			r.peers.stopAdmission()
 			_ = r.peers.flushDeferred()
 		}
 		r.cancel()
-		var errs []error
-		if r.deferredFlushDone != nil {
+		goruntimeregistry.SafeGo(r.goroutines, goruntimeregistry.TaskChannelQuorumOwner, r.cleanup)
+	})
+	select {
+	case <-r.cleanupDone:
+		return r.closeErr
+	default:
+	}
+	select {
+	case <-r.cleanupDone:
+		return r.closeErr
+	case <-ctx.Done():
+		select {
+		case <-r.cleanupDone:
+			return r.closeErr
+		default:
+			return &runtimeStopIncompleteError{cause: ctx.Err()}
+		}
+	}
+}
+
+// runtimeStopIncompleteError distinguishes an expired waiter from a completed
+// cleanup with diagnostics, so callers retain dependencies until a later join.
+type runtimeStopIncompleteError struct{ cause error }
+
+func (e *runtimeStopIncompleteError) Error() string {
+	return "channel replication: stop incomplete: " + e.cause.Error()
+}
+
+func (e *runtimeStopIncompleteError) Unwrap() error        { return e.cause }
+func (e *runtimeStopIncompleteError) StopIncomplete() bool { return true }
+
+// cleanup is the sole owner of executor shutdown. It never uses a Close
+// caller's context, and keeps retrying retained terminal debt before closing
+// either pool's admission. One fixed ticker replaces the stopped flusher.
+func (r *Runtime) cleanup() {
+	if r.deferredFlushDone != nil {
+		<-r.deferredFlushDone
+	}
+	if r.peers != nil {
+		interval := r.cleanupRetry
+		if interval <= 0 {
+			interval = defaultRuntimeTrailingFlush
+		}
+		ticker := time.NewTicker(interval)
+		for !r.peers.drainAccepted() {
 			select {
-			case <-r.deferredFlushDone:
-			case <-ctx.Done():
-				errs = append(errs, ctx.Err())
+			case <-r.peers.progress:
+			case <-ticker.C:
 			}
 		}
-		if err := r.repairs.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		if err := r.peerPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		if err := r.localPool.Close(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		r.closeErr = errors.Join(errs...)
-	})
-	return r.closeErr
+		ticker.Stop()
+	}
+	ctx := context.Background()
+	var errs []error
+	if err := r.repairs.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := r.peerPool.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := r.callbackPool.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	if err := r.localPool.Close(ctx); err != nil {
+		errs = append(errs, err)
+	}
+	r.closeErr = errors.Join(errs...)
+	close(r.cleanupDone)
 }
 
 func (l *runtimeLocalDurability) submitLocal(ctx context.Context, proposal durableProposal, complete func(durabilityCompletion)) error {
@@ -419,25 +513,42 @@ func (l *runtimeLocalDurability) submitLocal(ctx context.Context, proposal durab
 	if l.runtime.closed.Load() {
 		return ch.ErrClosed
 	}
-	return l.runtime.localPool.Submit(ctx, localDurabilityItem{proposal: proposal.freeze(), complete: complete, submittedAt: time.Now()})
+	observation := rpctrace.AppendPhaseObserverFrom(ctx)
+	var queuePhase rpctrace.AppendPhaseEnd
+	if observation != nil {
+		queuePhase = observation.BeginAppendPhase(rpctrace.StageChannelLocalQueue)
+	}
+	err := l.runtime.localPool.Submit(ctx, localDurabilityItem{proposal: proposal.freeze(), complete: complete, submittedAt: time.Now(), observation: observation, queuePhase: queuePhase})
+	if err != nil {
+		queuePhase.End(rpctrace.ResultFor(err))
+	}
+	return err
 }
 
 func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabilityItem) error {
 	batchStartedAt := time.Now()
 	for _, item := range items {
+		item.queuePhase.End(rpctrace.ResultOK)
 		observeReplicationStage(l.observer, stageQuorumLocalQueue, nil, batchStartedAt.Sub(item.submittedAt))
 	}
 	mutations := make([]Mutation, len(items))
 	for index, item := range items {
 		proposal := item.proposal
 		mutations[index] = Mutation{
-			ChannelKey: proposal.channelKey, ChannelID: proposal.channelID,
+			CommitObservation: rpctrace.CommitObservationForAppend(item.observation),
+			ChannelKey:        proposal.channelKey, ChannelID: proposal.channelID,
 			Manifest: proposal.manifest, Records: proposal.records, Committed: proposal.committed, Class: MutationClassLeaderQuorum,
 			ServerAllocatedMessageIDs: proposal.serverAllocatedMessageIDs,
+			Writer:                    proposal.writer,
 		}
 	}
 	ctx, cancel := context.WithTimeout(l.runtime.ctx, l.timeout)
 	storeStartedAt := time.Now()
+	for i := range items {
+		if items[i].observation != nil {
+			items[i].syncPhase = items[i].observation.BeginAppendPhase(rpctrace.StageChannelLocalSync)
+		}
+	}
 	results := l.store.Sync(ctx, mutations)
 	cancel()
 	var storeErr error
@@ -458,20 +569,36 @@ func (l *runtimeLocalDurability) runBatch(_ context.Context, items []localDurabi
 	observeReplicationStage(l.observer, stageQuorumLocalStore, storeErr, time.Since(storeStartedAt))
 	if len(results) != len(items) {
 		for _, item := range items {
+			item.syncPhase.End(rpctrace.ResultUnfinished)
+		}
+		for _, item := range items {
 			item.complete(durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errInvalidExchangeResult})
 		}
 		return nil
 	}
+	// Sync returned for every item. Close all of its observations before any
+	// completion can block on quorum, publication, or another downstream owner.
 	for index, item := range items {
-		result := results[index]
-		completion := durabilityCompletion{outcome: result.Outcome, err: result.Err}
-		if !validLocalDurabilityResult(item.proposal, result) {
-			completion = durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errInvalidExchangeResult}
+		if item.syncPhase != nil {
+			completion := normalizeLocalDurabilityCompletion(item.proposal, results[index])
+			item.syncPhase.End(rpctrace.ResultFor(completion.err))
 		}
+	}
+	for index, item := range items {
+		completion := normalizeLocalDurabilityCompletion(item.proposal, results[index])
 		observeReplicationStage(l.observer, stageQuorumLocalEndToEnd, completion.err, time.Since(item.submittedAt))
 		item.complete(completion)
 	}
 	return nil
+}
+
+// normalizeLocalDurabilityCompletion preserves the original item-aligned
+// durability result for both observation and the ordered completion callback.
+func normalizeLocalDurabilityCompletion(proposal durableProposal, result MutationResult) durabilityCompletion {
+	if !validLocalDurabilityResult(proposal, result) {
+		return durabilityCompletion{outcome: ch.AppendOutcomeUnknown, err: errInvalidExchangeResult}
+	}
+	return durabilityCompletion{outcome: result.Outcome, err: result.Err}
 }
 
 func validLocalDurabilityResult(proposal durableProposal, result MutationResult) bool {
@@ -582,6 +709,8 @@ func (o *runtimeRepairOwner) InstallAuthority(authority Authority) {
 			return
 		}
 		if comparison == 0 && current.channelID == authority.ChannelID {
+			current.released = false
+			o.authorities[authority.Key] = current
 			o.mu.Unlock()
 			return
 		}
@@ -606,7 +735,55 @@ func (o *runtimeRepairOwner) InstallAuthority(authority Authority) {
 	o.signal()
 }
 
+// ReleaseAuthority retires only the exact quiesced resident authority. Accepted
+// peer callbacks may still discover repair debt after a quorum receipt, so the
+// record survives until both peer ownership and every follower repair retire.
+func (o *runtimeRepairOwner) ReleaseAuthority(key ch.ChannelKey, expected AuthorityID) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	current, ok := o.authorities[key]
+	if !ok || current.id != expected {
+		return
+	}
+	current.released = true
+	o.authorities[key] = current
+	o.retireReleasedAuthorityLocked(key)
+}
+
+func (o *runtimeRepairOwner) retireReleasedAuthority(key ch.ChannelKey) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.retireReleasedAuthorityLocked(key)
+}
+
+// Lock order is repair owner then peer owner. Peer idle notifications invoke
+// this only after releasing the peer lock. Membership bounds the pending scan.
+func (o *runtimeRepairOwner) retireReleasedAuthorityLocked(key ch.ChannelKey) {
+	current, ok := o.authorities[key]
+	if !ok || !current.released || o.peers.hasChannelWork(key) {
+		return
+	}
+	for _, follower := range current.replicas {
+		if o.pending[runtimeRepairKey{channel: key, follower: follower}] != nil {
+			return
+		}
+	}
+	delete(o.authorities, key)
+}
+
+// repairAuthorityID is the authority that owns a repair: its explicit writer
+// once promises are active (a promise-mode leader may repair an older
+// authority's tail, since no barrier is written), otherwise the manifest's.
 func repairAuthorityID(repair followerRepair) AuthorityID {
+	if repair.writer != (AuthorityID{}) {
+		return repair.writer
+	}
 	return AuthorityID{
 		ChannelEpoch: repair.manifest.ChannelEpoch,
 		LeaderTerm:   repair.manifest.LeaderTerm,
@@ -630,7 +807,7 @@ func validFollowerRepair(repair followerRepair) bool {
 }
 
 func mergeFollowerRepair(current, incoming followerRepair) (followerRepair, bool) {
-	comparison := compareRepairAuthority(incoming.manifest, current.manifest)
+	comparison := compareAuthorityID(repairAuthorityID(incoming), repairAuthorityID(current))
 	if comparison < 0 {
 		return current, false
 	}
@@ -643,18 +820,12 @@ func mergeFollowerRepair(current, incoming followerRepair) (followerRepair, bool
 		merged.needFrom = incoming.needFrom
 	}
 	if incoming.manifest.LastOffset > merged.manifest.LastOffset {
+		merged.writer = incoming.writer
 		merged.channelID = incoming.channelID
 		merged.leader = incoming.leader
 		merged.manifest = incoming.manifest
 	}
 	return merged, merged != current
-}
-
-func compareRepairAuthority(left, right ch.ProposalManifest) int {
-	return compareAuthorityID(
-		AuthorityID{ChannelEpoch: left.ChannelEpoch, LeaderTerm: left.LeaderTerm, FenceVersion: left.FenceVersion},
-		AuthorityID{ChannelEpoch: right.ChannelEpoch, LeaderTerm: right.LeaderTerm, FenceVersion: right.FenceVersion},
-	)
 }
 
 func (o *runtimeRepairOwner) signal() {
@@ -738,6 +909,7 @@ func (o *runtimeRepairOwner) finish(key runtimeRepairKey, completed *runtimeRepa
 			entry.queued = true
 			o.ready = append(o.ready, key)
 		}
+		o.retireReleasedAuthorityLocked(key.channel)
 	}
 	o.mu.Unlock()
 	o.signal()
@@ -829,6 +1001,7 @@ func (o *runtimeRepairOwner) repairFromFrontier(ctx context.Context, repair foll
 				Leader: repair.leader, Follower: repair.follower,
 				Manifest: proposal.Manifest, Records: proposal.Records,
 				Committed: minUint64(max(state.Committed, repair.committed), proposal.Manifest.LastOffset),
+				Writer:    repair.writer,
 			}
 			resultCh := make(chan ReplicateResult, 1)
 			errCh := make(chan error, 1)

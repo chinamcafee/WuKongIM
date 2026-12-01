@@ -36,13 +36,20 @@ management, plugins, diagnostics, and bounded operations observations.
    order, command flags, and owned payloads; `message.PageReader` selects pages.
    Channel append clones payload bytes once and explicitly transfers that
    immutable ownership to the Channel runtime. Mutable recipient metadata is
-   reread from the Slot leader per routed batch; only person metadata is cached.
-   First person SENDs commit coalesced Channel directory tasks/runtime metadata;
-   the asynchronous projector later ensures UID memberships and publishes ready.
-2. Presence reconstruction coalesces target groups into one bounded read per
-   active owner instead of repeating unavailable-owner timeouts per Hash Slot. It validates each
-   owner boot identity, and rechecks current membership and Slot authority before
-   publishing a complete result. Unknown or unavailable proof remains explicit.
+   reread from the Slot leader per routed batch. The person recipient cache retains up to 32,768 recent identities and 4 MiB of owned identity bytes; misses read authority and restore fences late fills.
+   First ordinary persistent person SENDs coalesce source tasks/runtime metadata and directly dispatch projection to the source leader.
+   UID memberships and generation-fenced Ready commit before append; Pending keeps its original captured tail. Ready/epoch/route proof travels to append without renewal; hot permission reads include it in their existing snapshot.
+2. Full presence maps rare Controller claims to usecase generations; actual Slot
+   checks and locally published serving gates remain cluster responsibilities.
+   Owner calls select local versus independent versioned RPC without a legacy
+   fallback. The usecase owns all-owner coverage, paging and suspect policy.
+   Register/Commit retain their actual authority receipt and pending claim;
+   pending client tokens include G so an identical-fence rebuild cannot alias.
+   Touch/close use the local applied claim, adding no per-flush Controller RPC.
+   Original caller/result credits remain owned through real I/O and publication.
+   Legacy UID reconstruction retains its two-second chain/one-second-per-owner,
+   exact fences, original-call caps and explicit-unsupported compatibility.
+   Decoded/page ownership excludes wire, Directory, allocator overhead and RSS.
 3. Presence and recipient adapters resolve exact fenced targets, group work by
    owner, and choose the local authority or one typed RPC envelope per owner.
    UID-list endpoint lookup resolves at most 256 inputs per page, groups by the
@@ -51,9 +58,14 @@ management, plugins, diagnostics, and bounded operations observations.
    endpoint evidence fails the whole UID-list lookup.
 3. Management and operations adapters receive policy-validated requests,
    select node-local or peer execution, and return bounded, redacted read
-   models with partial evidence explicit. Revision-fenced management writes may
+   models with partial evidence explicit. Channel-scoped Manager message pages
+   use routed committed reads from the Channel leader, retaining pagination and
+   read errors without falling back to a stale local replica. Revision-fenced management writes may
    read the Controller-visible snapshot separately from the Node-applied read
    model so runtime reconciliation cannot stall their CAS convergence.
+   Channel observations group exact leader targets with four-call concurrency
+   and a five-second budget. Local reads never activate runtimes; unavailable
+   peers, malformed replies and stale fences remain unknown, preserving alignment.
 
 - Conversation list and legacy-sync previews use explicit persisted-head and
   persisted-message ports. Byte-limited scans preserve continuation; every item
@@ -64,12 +76,14 @@ management, plugins, diagnostics, and bounded operations observations.
 
 ## Invariants and Failure Semantics
 
+- Presence recovery failures freeze physical-round reason, executed stages, owner/page progress and policy/port-entry/elapsed budgets; no caller trace is invented. Original error families, proofs, fences and retry decisions stay unchanged.
+  Terminal RPC correlation is bounded and diagnostic-only; every owner page resets
+  capture, with disabled, exhausted and unbound observation explicit.
 - Route, leader, term, epoch, revision, lease and optional prepared-append route fences must be forwarded
   exactly; preferred or cached ownership must never replace observed authority.
 - Missing leaders, stale routes, unavailable placement, and write fences fail
   closed as typed retryable errors, including a stopped or unreachable append
-  authority transport. Context cancellation and deadlines remain
-  unchanged.
+  authority transport. Caller cancellation and deadlines remain authoritative.
 - CMD discovery may precede the first command log. Its reader treats only the
   routed typed Channel-not-found result as empty, matching the bind tail read.
   CMD reads batch up to 32 directory channels through authoritative source
@@ -95,9 +109,9 @@ management, plugins, diagnostics, and bounded operations observations.
   metadata to routed Channel admission, using the app's message-ID allocator.
   Confirmed runtime absence uses the existing bounded Channel initializer, then
   rereads fresh Slot fences. No business metadata creation, policy retry or authority fallback is allowed.
-- Person-directory batching shares duplicate Channel results, detaches canceled
-  waiters without canceling accepted work. Admission proves a durable task, not
-  committed UID membership; MQTT future-source admission needs a separate barrier.
+- Person-directory preparation shares Channel/generation results and detaches canceled waiters without canceling accepted work. The writer forwards aligned membership results as physical Slot groups complete.
+  Eight active batches and 4096 mutations/waiters bound cold preparation. A 1 ms timer ends initial collection unless the 32-item target seals the batch first; partial batches keep collecting while execution is busy, avoiding a backlog of sealed tiny batches. An owner that waited for an execution credit takes an already-ready admission-order prefix within the existing 128-item physical call bound; an unfitting ready head is not bypassed. Collection adds no new timer, and the executing owner retains every transferred mutation and physical call through Stop. Retryable failures precede append.
+  MQTT future-source protection/registration retains its additional barrier; ordinary Ready does not replace it.
 - Mutable request and response payloads crossing runtime ownership boundaries
   are cloned unless the contract explicitly transfers ownership.
 - Node lifecycle, Slot movement, retention, and Controller changes are executed
@@ -106,6 +120,8 @@ management, plugins, diagnostics, and bounded operations observations.
 - Fanout and diagnostic work must remain concurrency-, deadline-, and result-
   bounded and must not place user, Channel, Slot, or node identities in metric
   labels.
+- Optional RPC phases distinguish admission from each owner read and retain context
+  metadata under the owner/read-chain deadlines, without changing membership or authority proofs.
 
 - Message-update storage maps a narrow usecase port to authoritative Slot operations. Read adapters preserve edit version/time and byte-limited continuation after content growth; committed history and persisted previews retain separate base-read semantics.
 
@@ -114,11 +130,14 @@ The append adapter promotes storage non-submission evidence only with `errors.Is
   facts to Slot-owned commands and fresh node-batched reads. User policy results
   omit credentials; message policy remains in the usecase. Both scalar and batch
   reads map stale authority and saturated admission to typed retryable failures.
+  Measured ingress admission rejections copy the Slot snapshot into the message
+  error contract without changing mapped error text or identities. Plain busy
+  and receiver-side errors do not imply measured ingress occupancy.
 
 ## Read First
 - [Append adapter](channel_append.go)
 - [Metadata adapter](channel_metadata.go)
-- [Presence adapter](presence.go)
+- [Presence generation adapter](presence_generation.go)
 - [Management adapters](management.go)
 - [Operations projection](opsobserve.go)
 
@@ -127,6 +146,4 @@ The append adapter promotes storage non-submission evidence only with `errors.Is
 Update this file when the package gains or removes an adapter family, changes
 authority or error mapping, changes local/remote routing ownership, alters
 batch alignment or payload ownership, or changes a safety boundary for a
-durable management operation.
-
-Link-U badge scans use bounded original committed reads routed to Channel authority, excluding self-sent, SyncOnce and non-red-dot records. They never infer unread from an ingress replica or from edited payload bytes.
+durable management operation. Link-U badge scans use bounded original committed reads routed to Channel authority, excluding self-sent, SyncOnce and non-red-dot records. They never infer unread from an ingress replica or from edited payload bytes.

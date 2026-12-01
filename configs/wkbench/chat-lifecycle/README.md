@@ -9,11 +9,64 @@ credentials in YAML. `local-shakeout.yaml` keeps the same 12 logical Slot Raft G
 physical hash slots, replicas 3/3, real TCP traffic, and zero-coverage paginated
 conversation sync at smaller scale. Its native-process default keeps 2,500
 simultaneously online users, 500 fixed groups including one 100,000-member
-group, and 100 SEND/s. This is the highest sustained profile validated on the
-shared developer workstation; 5,000 users completed login and sync but made
-the three service nodes and three workers contend on one local filesystem,
+group, and 500 SEND/s with a two-second, 1,000-message burst budget. The former
+100 SEND/s default could not admit its mandatory bootstrap conversation bursts
+before the unchanged five-minute eligibility window. A fixed-clock regression
+checks the configured 500 SEND/s grant budget through that boundary for all three
+workers; the Linux regression also uses 500 SEND/s. Neither check establishes a
+particular developer workstation's sustained capacity: the full local shakeout
+must still run there with the unchanged 400 ms hot SENDACK P99 and correctness
+thresholds. Three service nodes and three workers share one local filesystem,
 which is not representative of the four-host cloud topology. It is not formal
 evidence.
+
+The two Linux profiles set `first_attempt_timeout: 5s` for original SENDs.
+Hot retries wait two seconds, and cold retries wait five seconds. The profiles
+retain the reviewed retry delays and percentile, correctness, and resource
+gates. Capacity and recovery inherit the original formal configuration.
+
+These profiles emit report schema `wukongim/chat-lifecycle-report/v12` and
+threshold contract `wukongim/chat-lifecycle-thresholds/v6`. Reports with the
+original hot/cold attempt budgets retain v8/v2 and their existing interpretation.
+`qualification.scope` distinguishes
+`local_diagnostic`, `rehearsal`, and `formal_protocol`. A formal-protocol report
+still needs matching external Linux deployment and independent-host/disk
+receipts; its profile alone does not prove the operating system or hardware.
+The legacy v7 report remains historical evidence. Capacity requires current
+reports with the exact same configuration, including the original-attempt
+budget, and the same live dataset and Worker generation.
+
+Latency warmup is ten minutes; resource-trend warmup remains two hours in the
+formal and rehearsal profiles. The first valid cumulative cut after latency
+warmup is a baseline, not a measured interval. Positive qualification requires
+a complete rolling ten-minute interval and at least 1,000 observations for each
+of hot SENDACK, cold SENDACK, and full-sync attempts, with a final cut no older
+than five seconds. This count floor resolves the p99.9 rank; it is not a
+statistical confidence guarantee. Samples count valid cumulative deltas ending
+within the window, without interpolating individual events at its boundary.
+Gaps longer than ten minutes reset positive qualification. Resource-only cuts
+do not refresh latency evidence. Numerical latency limits and their five-minute
+sustained-breach rule are unchanged, as are correctness and resource gates.
+Short diagnostic runs can finish without qualifying; they cannot produce a
+rehearsal pass or formal pass from missing latency evidence.
+
+Qualification persists `baseline_elapsed`, `window_start_elapsed`, and
+`window_end_elapsed` from the same process-start monotonic clock. Window
+duration, order, and freshness use these positions after JSON serialization;
+wall timestamps are retained for audit. The reader neither reconstructs missing
+positions from wall time nor upgrades older reports. Clock-rounding differences
+therefore cannot invalidate an otherwise identical measured window.
+
+Messages separately report `first_attempt_deadlines`,
+`first_attempt_deadline_resolved`, and `first_attempt_timeouts`.
+Confirmed timeouts count the first attempt's own transport-observed ACK/error
+at or after its deadline, excluding local admission errors. They are a lower
+bound: an unobserved first result, cancellation, receipt expiry, or invalid
+clock leaves unresolved coverage. Show `deadlines - resolved` alongside the
+count; zero confirmed timeouts with incomplete coverage does not establish
+that every first attempt met its deadline. Retry attempts, explicit product
+first-attempt failures, and confirmed timeouts are different counters and must
+not be summed. No new timeout-rate gate is introduced.
 
 The reviewed empty-dataset bootstrap rate is one global 100 logins/second until
 all 10,000 users are simultaneously online. This does not bypass startup work:

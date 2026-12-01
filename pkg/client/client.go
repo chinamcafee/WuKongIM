@@ -34,9 +34,11 @@ type Client struct {
 	mu         sync.Mutex
 	conn       net.Conn
 	session    *wkprotoenc.SessionCrypto
-	closed     bool
-	writeCh    chan writeRequest
-	closeCh    chan struct{}
+	// connectFingerprint belongs to conn and is absent unless explicitly enabled.
+	connectFingerprint [16]byte
+	closed             bool
+	writeCh            chan writeRequest
+	closeCh            chan struct{}
 	// inflight limits SENDs that have been admitted and are waiting for SENDACK.
 	inflight chan struct{}
 	// pending tracks SEND requests waiting for SENDACK frames from the reader loop.
@@ -141,58 +143,49 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (*frame.Conna
 	if c.closed {
 		c.mu.Unlock()
 		err := ErrClosed
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "local", err, nil, nil)
 	}
 	if c.terminalFence != terminalFenceOpen {
 		c.mu.Unlock()
 		err := ErrTerminalFenceActive
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "local", err, nil, nil)
 	}
 	c.mu.Unlock()
 
 	conn, err := c.cfg.Dialer.DialContext(ctx, "tcp", c.cfg.Addr)
 	if err != nil {
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "dial", err, nil, nil)
 	}
 	if err = ctx.Err(); err != nil {
 		_ = conn.Close()
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "dial", err, nil, nil)
 	}
 
 	packet := c.crypto.connectPacket(opts)
 	if err = c.writeFrameSync(ctx, conn, packet); err != nil {
 		_ = conn.Close()
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "connect_write", err, packet, nil)
 	}
 
 	f, err := c.readFrameSync(ctx, conn)
 	if err != nil {
 		_ = conn.Close()
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "connack_read", err, packet, nil)
 	}
 	ack, ok := f.(*frame.ConnackPacket)
 	if !ok {
 		_ = conn.Close()
 		err = fmt.Errorf("client: expected CONNACK, got %s", f.GetFrameType())
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "frame", err, packet, nil)
 	}
 	if ack.ReasonCode != frame.ReasonSuccess {
 		_ = conn.Close()
 		err = fmt.Errorf("client: connack reason=%s", ack.ReasonCode)
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "rejected", err, packet, ack)
 	}
 	if err = c.crypto.applyConnack(ack); err != nil {
 		_ = conn.Close()
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "crypto", err, packet, nil)
 	}
 
 	var oldConn net.Conn
@@ -202,21 +195,22 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (*frame.Conna
 		c.mu.Unlock()
 		_ = conn.Close()
 		err = ErrClosed
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "local", err, packet, nil)
 	}
 	if c.terminalFence != terminalFenceOpen {
 		c.mu.Unlock()
 		_ = conn.Close()
 		err = ErrTerminalFenceActive
-		c.observeConnect(opts, time.Since(started), err)
-		return nil, err
+		return nil, c.failConnect(opts, started, "local", err, packet, nil)
 	}
 	oldConn = c.conn
 	oldPending = c.pending
 	oldRecvNotify := c.recvNotify
 	oldRecvActive := c.recvErr == nil
 	c.conn = conn
+	if c.cfg.EnableAttemptLinkDiagnostics {
+		c.connectFingerprint = frame.HandshakeFingerprint(packet.ClientKey, packet.ClientTimestamp)
+	}
 	c.session = c.crypto.currentSession()
 	c.pending = newPendingTracker()
 	c.recvCh = make(chan *frame.RecvPacket, c.cfg.InboundFrameBufferSize)
@@ -251,6 +245,7 @@ func (c *Client) Close() error {
 	c.failActiveTerminalFenceLocked(ErrClosed)
 	conn := c.conn
 	c.conn = nil
+	c.connectFingerprint = [16]byte{}
 	c.session = nil
 	c.recvCh = make(chan *frame.RecvPacket, c.cfg.InboundFrameBufferSize)
 	c.recvOwnership = &inboundOwnership{recvCh: c.recvCh}
@@ -1120,4 +1115,18 @@ func (c *Client) observeSendBatch(records int, bytes int, elapsed time.Duration,
 		Elapsed: elapsed,
 		Err:     err,
 	})
+}
+
+// ConnectFingerprint returns only the currently published opt-in connection
+// tuple digest. Repeated tuples are not a global uniqueness guarantee.
+func (c *Client) ConnectFingerprint() [16]byte {
+	if c == nil || !c.cfg.EnableAttemptLinkDiagnostics {
+		return [16]byte{}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.conn == nil {
+		return [16]byte{}
+	}
+	return c.connectFingerprint
 }

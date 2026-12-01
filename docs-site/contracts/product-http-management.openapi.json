@@ -295,11 +295,11 @@
       "post": {
         "operationId": "addChannelAllowlistMembers",
         "summary": "Add Channel allowlist members",
-        "description": "Adds non-blank UIDs to the Channel allowlist; the route retains its legacy whitelist name.",
+        "description": "Adds non-blank UIDs to the Channel allowlist. For a person Channel, prepares both memberships and refreshes only the whitelist owner's activation.",
         "x-i18n": {
           "zh": {
             "summary": "添加 Channel 白名单成员",
-            "description": "向 Channel 允许列表添加非空白 UID；路由沿用 whitelist 命名。"
+            "description": "将非空白 UID 加入频道允许列表。个人频道会准备双方成员关系，并仅刷新白名单所属用户的会话激活时间。"
           }
         },
         "tags": ["Channels"],
@@ -494,11 +494,11 @@
       "post": {
         "operationId": "clearConversationUnread",
         "summary": "Clear Conversation unread",
-        "description": "Advances read_seq to the latest committed Channel head. The contract omits legacy message_seq; the runtime ignores it.",
+        "description": "Advances read_seq to the committed Channel head and refreshes activation. The contract omits legacy message_seq; the runtime ignores it.",
         "x-i18n": {
           "zh": {
             "summary": "清除会话未读",
-            "description": "把 read_seq 推进到最新已提交 Channel head；合同不发布旧 message_seq，运行时会忽略它。"
+            "description": "将 read_seq 推进到已提交的频道末尾并刷新会话激活时间。合同不发布旧 message_seq，运行时会忽略它。"
           }
         },
         "tags": ["Conversations"],
@@ -530,11 +530,11 @@
       "post": {
         "operationId": "setConversationUnread",
         "summary": "Set maximum Conversation unread",
-        "description": "Advances read_seq so no more than unread messages remain. It never increases the unread count.",
+        "description": "Advances read_seq so at most unread messages remain, and refreshes conversation activation even when the read position stays the same.",
         "x-i18n": {
           "zh": {
             "summary": "设置会话未读上限",
-            "description": "推进 read_seq，使未读数不超过 unread；该操作不会增加未读数。"
+            "description": "推进 read_seq，使未读数不超过 unread。已读位置不变时也会刷新会话激活时间。"
           }
         },
         "tags": ["Conversations"],
@@ -1109,8 +1109,8 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0,
-            "description": "Nanosecond timestamp of the last explicit activation; 0 means not explicitly activated.",
-            "x-i18n": { "zh": { "description": "最近一次显式激活的纳秒时间戳；0 表示未显式激活。" } }
+            "description": "Nanosecond timestamp of the last explicit activation or unread-count action; 0 means unset or cleared by hiding.",
+            "x-i18n": { "zh": { "description": "最近一次显式激活或未读数操作的纳秒时间戳；0 表示未设置或已被隐藏操作清零。" } }
           },
           "read_seq": {
             "type": "integer",

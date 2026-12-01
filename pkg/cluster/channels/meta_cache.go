@@ -2,7 +2,9 @@ package channels
 
 import (
 	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	ch "github.com/WuKongIM/WuKongIM/pkg/channel"
 )
@@ -12,39 +14,292 @@ type MetaCacheObserver interface {
 	ObserveChannelMetaCache(result string)
 }
 
-// channelMetaCache retains a monotonic metadata floor for every resolved
-// channel while hiding explicitly invalidated versions from append routing.
+const (
+	appendMetaCacheMaxEntries = 32_768
+	appendMetaCacheMaxBytes   = 16 << 20
+	// Charge the fixed entry, list and map overhead, then add owned payloads.
+	appendMetaCacheEntryBytes = 384
+)
+
+// channelMetaCache bounds retained reloadable routes and pins their version
+// floor across authority reads and runtime application.
 type channelMetaCache struct {
 	// mu serializes metadata-floor installation and version invalidation.
-	mu sync.RWMutex
-	// items stores the newest complete or generation-bearing metadata observed.
-	items map[ch.ChannelID]ch.Meta
-	// stale marks an installed exact version unusable until a fresh resolve
-	// confirms the same complete version or installs a newer one.
-	stale map[ch.ChannelID]struct{}
+	mu    sync.RWMutex
+	items map[ch.ChannelID]*appendMetaEntry
+	// Only idle entries are linked, in order of most recent use.
+	newest, oldest *appendMetaEntry
+	entries        int
+	bytes          int
+	evicted        bool
+	// canReload limits eviction to identities that the authority can re-read.
+	canReload func(ch.ChannelID) bool
+}
+
+type appendMetaEntry struct {
+	id           ch.ChannelID
+	floor        appendMetaFloor
+	invalidated  appendRouteVersion
+	invalidation uint64
+	newer, older *appendMetaEntry
+	bytes        int
+	users        int
+	reloadable   bool
+	known        bool
+	blocked      bool
+	// transient retains an oversized floor only while concurrent callers are pinned.
+	transient bool
+}
+
+// appendRouteVersion records the highest published version invalidated while
+// an evicted entry is being loaded. It owns no route payload.
+type appendRouteVersion struct {
+	epoch, leaderEpoch, generation uint64
+	leader                         ch.NodeID
+}
+
+func (v appendRouteVersion) meta() ch.Meta {
+	return ch.Meta{Epoch: v.epoch, LeaderEpoch: v.leaderEpoch, RouteGeneration: v.generation, Leader: v.leader}
+}
+
+func routeVersionOf(meta ch.Meta) appendRouteVersion {
+	return appendRouteVersion{epoch: meta.Epoch, leaderEpoch: meta.LeaderEpoch, generation: meta.RouteGeneration, leader: meta.Leader}
+}
+
+func (entry *appendMetaEntry) allows(meta ch.Meta, readStarted uint64) bool {
+	return !entry.blocked && (entry.invalidated == (appendRouteVersion{}) ||
+		appendMetaNewer(entry.invalidated.meta(), meta) ||
+		(entry.invalidation == readStarted && entry.invalidated == routeVersionOf(meta)))
+}
+
+// pin protects a channel's floor across an RPC or runtime apply. A cache miss
+// after eviction needs a fresh authority read before it can publish.
+func (c *channelMetaCache) pin(id ch.ChannelID) (cold bool, readStarted uint64, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.items[id]
+	if entry == nil {
+		entry = c.addLocked(id)
+		if entry == nil {
+			return false, 0, false
+		}
+	}
+	if entry.blocked {
+		return false, 0, false
+	}
+	c.unlinkIdleLocked(entry)
+	entry.users++
+	return entry.reloadable && (entry.transient || (c.evicted && !entry.known)), entry.invalidation, true
+}
+
+func (c *channelMetaCache) unpin(id ch.ChannelID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.items[id]
+	entry.users--
+	if entry.users == 0 {
+		if !entry.known || entry.blocked || entry.transient {
+			c.removeLocked(entry)
+		} else if entry.reloadable {
+			c.linkNewestLocked(entry)
+		}
+	}
+}
+
+func (c *channelMetaCache) addLocked(id ch.ChannelID) *appendMetaEntry {
+	reloadable := c.canReload == nil || c.canReload(id)
+	charge := 0
+	if reloadable {
+		charge = appendMetaCacheEntryBytes + len(id.ID)
+		if !c.makeRoomLocked(1, charge) {
+			return nil
+		}
+		c.entries++
+		c.bytes += charge
+	}
+	if c.items == nil {
+		c.items = make(map[ch.ChannelID]*appendMetaEntry)
+	}
+	id.ID = strings.Clone(id.ID)
+	entry := &appendMetaEntry{id: id, bytes: charge, reloadable: reloadable}
+	c.items[id] = entry
+	return entry
+}
+
+func (c *channelMetaCache) makeRoomLocked(entries, bytes int) bool {
+	if bytes > appendMetaCacheMaxBytes {
+		return false
+	}
+	for c.entries+entries > appendMetaCacheMaxEntries || c.bytes+bytes > appendMetaCacheMaxBytes {
+		if c.oldest == nil {
+			return false
+		}
+		c.removeLocked(c.oldest)
+		c.evicted = true
+	}
+	return true
+}
+
+func (c *channelMetaCache) removeLocked(entry *appendMetaEntry) {
+	c.unlinkIdleLocked(entry)
+	delete(c.items, entry.id)
+	if entry.reloadable {
+		c.entries--
+		c.bytes -= entry.bytes
+	}
+}
+
+func (c *channelMetaCache) linkNewestLocked(entry *appendMetaEntry) {
+	entry.older = c.newest
+	if c.newest == nil {
+		c.oldest = entry
+	} else {
+		c.newest.newer = entry
+	}
+	c.newest = entry
+}
+
+func (c *channelMetaCache) unlinkIdleLocked(entry *appendMetaEntry) {
+	if entry.newer == nil && c.newest != entry {
+		return
+	}
+	if entry.newer == nil {
+		c.newest = entry.older
+	} else {
+		entry.newer.older = entry.older
+	}
+	if entry.older == nil {
+		c.oldest = entry.newer
+	} else {
+		entry.older.newer = entry.newer
+	}
+	entry.newer, entry.older = nil, nil
+}
+
+// appendMetaFloor keeps the identity in the map key, the invalidation bit in
+// the same entry, and rare write fences out of the common route footprint.
+type appendMetaFloor struct {
+	key                            ch.ChannelKey
+	epoch, leaderEpoch, generation uint64
+	leader                         ch.NodeID
+	retentionThroughSeq            uint64
+	minISR                         int
+	leaseUntil                     time.Time
+	writeFence                     *ch.WriteFence
+	// replicas owns its array. A distinct ISR is stored in the capacity tail.
+	replicas                       []ch.NodeID
+	status                         ch.Status
+	isrMatchesReplicas, appendable bool
+	stale                          bool
+}
+
+// view borrows immutable rosters while the caller owns the cache lock. Return
+// a clone to any consumer outside the cache.
+func (f appendMetaFloor) view(id ch.ChannelID) ch.Meta {
+	isr := f.replicas[len(f.replicas):cap(f.replicas)]
+	if f.isrMatchesReplicas {
+		isr = f.replicas
+	}
+	meta := ch.Meta{
+		ID: id, Key: f.key, Epoch: f.epoch, LeaderEpoch: f.leaderEpoch, RouteGeneration: f.generation,
+		Leader: f.leader, Replicas: f.replicas, ISR: isr, MinISR: f.minISR, LeaseUntil: f.leaseUntil,
+		RetentionThroughSeq: f.retentionThroughSeq, Status: f.status,
+	}
+	if f.writeFence != nil {
+		meta.WriteFence = *f.writeFence
+	}
+	return meta
+}
+
+func (c *channelMetaCache) storeLocked(id ch.ChannelID, meta ch.Meta, appendable bool) bool {
+	sameRoster := slices.Equal(meta.Replicas, meta.ISR)
+	rosterSize := len(meta.Replicas)
+	if !sameRoster {
+		rosterSize += len(meta.ISR)
+	}
+	entry := c.items[id]
+	if entry == nil {
+		entry = c.addLocked(id)
+		if entry == nil {
+			return false
+		}
+	}
+	c.unlinkIdleLocked(entry)
+	if entry.reloadable {
+		charge := appendMetaCacheEntryBytes + len(id.ID) + len(meta.Key) + len(meta.WriteFence.Token) + rosterSize*8
+		if charge > appendMetaCacheMaxBytes {
+			// Preserve the exact floor for in-flight readers, then require
+			// authority again once the last pin is released.
+			c.evicted = true
+			if entry.users == 0 {
+				c.removeLocked(entry)
+				return true
+			}
+			charge = appendMetaCacheEntryBytes + len(id.ID)
+			entry.transient = true
+		} else if !c.makeRoomLocked(0, charge-entry.bytes) {
+			c.evicted = true
+			if entry.users == 0 {
+				c.removeLocked(entry)
+			} else {
+				// A newer version was seen but could not be installed. Reject
+				// older results until a new authority read can start.
+				entry.blocked = true
+			}
+			return false
+		} else {
+			entry.transient = false
+		}
+		c.bytes += charge - entry.bytes
+		entry.bytes = charge
+	}
+	floor := appendMetaFloor{
+		key: ch.ChannelKey(strings.Clone(string(meta.Key))), epoch: meta.Epoch, leaderEpoch: meta.LeaderEpoch, generation: meta.RouteGeneration,
+		leader: meta.Leader, retentionThroughSeq: meta.RetentionThroughSeq, minISR: meta.MinISR,
+		leaseUntil: meta.LeaseUntil, status: meta.Status, appendable: appendable,
+		isrMatchesReplicas: sameRoster,
+	}
+	if meta.WriteFence != (ch.WriteFence{}) {
+		fence := meta.WriteFence
+		if !entry.transient {
+			fence.Token = strings.Clone(fence.Token)
+		}
+		floor.writeFence = &fence
+	}
+	roster := make([]ch.NodeID, rosterSize)
+	n := copy(roster, meta.Replicas)
+	if !floor.isrMatchesReplicas {
+		copy(roster[n:], meta.ISR)
+	}
+	floor.replicas = roster[:n]
+	entry.floor, entry.known, entry.invalidated = floor, true, appendRouteVersion{}
+	if entry.reloadable && entry.users == 0 {
+		c.linkNewestLocked(entry)
+	}
+	return true
 }
 
 // get returns one appendable, non-stale cached metadata snapshot.
 func (c *channelMetaCache) get(id ch.ChannelID) (ch.Meta, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.items == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.items[id]
+	if entry == nil || !entry.known || entry.blocked || entry.transient || entry.floor.stale || !entry.floor.appendable {
 		return ch.Meta{}, false
 	}
-	meta, ok := c.items[id]
-	_, invalidated := c.stale[id]
-	if !ok || invalidated || !cacheableAppendMeta(id, meta) {
-		return ch.Meta{}, false
+	if entry.reloadable && entry.users == 0 && c.newest != entry {
+		c.unlinkIdleLocked(entry)
+		c.linkNewestLocked(entry)
 	}
-	return cloneMeta(meta), true
+	return cloneMeta(entry.floor.view(id)), true
 }
 
 // installIfNewer advances the monotonic cache floor and returns the selected
 // newest snapshot.
-func (c *channelMetaCache) installIfNewer(id ch.ChannelID, meta ch.Meta) ch.Meta {
+func (c *channelMetaCache) installIfNewer(id ch.ChannelID, meta ch.Meta, readStarted uint64) ch.Meta {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	installed, _ := c.installIfNewerLocked(id, meta)
+	installed, _ := c.installIfNewerLocked(id, meta, readStarted)
 	return installed
 }
 
@@ -52,59 +307,63 @@ func (c *channelMetaCache) installIfNewer(id ch.ChannelID, meta ch.Meta) ch.Meta
 // monotonic floor and reports whether the result is fresh enough to use.
 // Appendability is deliberately separate: known non-appendable metadata is
 // retained as a floor but must not become a hot route.
-func (c *channelMetaCache) selectResolved(id ch.ChannelID, meta ch.Meta) (ch.Meta, bool) {
+func (c *channelMetaCache) selectResolved(id ch.ChannelID, meta ch.Meta, readStarted uint64) (ch.Meta, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if current, ok := c.items[id]; ok && !appendMetaNewer(current, meta) {
+	entry := c.items[id]
+	if entry != nil && !entry.allows(meta, readStarted) {
+		return ch.Meta{}, false
+	}
+	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), meta) {
+		current := entry.floor.view(id)
 		accepted := sameCompleteAppendMeta(current, meta)
 		if accepted {
-			delete(c.stale, id)
+			entry.floor.stale = false
 		}
-		_, invalidated := c.stale[id]
-		appendable := !invalidated && cacheableAppendMeta(id, current)
-		return cloneMeta(current), accepted || appendable
+		return cloneMeta(current), accepted || (!entry.floor.stale && entry.floor.appendable)
 	}
 	// Modern projections carry an exact route generation, so even a deleting
 	// or temporarily non-appendable record is a useful monotonic floor. Legacy
 	// generation-zero invalid metadata stays uncached so a corrected record at
 	// the same legacy fence can recover.
-	if cacheableAppendMeta(id, meta) || meta.RouteGeneration != 0 {
-		if c.items == nil {
-			c.items = make(map[ch.ChannelID]ch.Meta)
+	appendable := cacheableAppendMeta(id, meta)
+	if appendable || meta.RouteGeneration != 0 {
+		if !c.storeLocked(id, meta, appendable) {
+			return ch.Meta{}, false
 		}
-		c.items[id] = cloneMeta(meta)
-		delete(c.stale, id)
 	}
 	return cloneMeta(meta), true
 }
 
 // installIfNewerLocked advances the cache floor while the caller holds mu and
 // reports whether the candidate was accepted as the selected exact version.
-func (c *channelMetaCache) installIfNewerLocked(id ch.ChannelID, meta ch.Meta) (ch.Meta, bool) {
-	if c.items == nil {
-		c.items = make(map[ch.ChannelID]ch.Meta)
+func (c *channelMetaCache) installIfNewerLocked(id ch.ChannelID, meta ch.Meta, readStarted uint64) (ch.Meta, bool) {
+	entry := c.items[id]
+	if entry != nil && !entry.allows(meta, readStarted) {
+		return ch.Meta{}, false
 	}
-	if current, ok := c.items[id]; ok && !appendMetaNewer(current, meta) {
+	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), meta) {
+		current := entry.floor.view(id)
 		accepted := sameCompleteAppendMeta(current, meta)
 		if accepted {
-			delete(c.stale, id)
+			entry.floor.stale = false
 		}
 		return cloneMeta(current), accepted
 	}
-	installed := cloneMeta(meta)
-	c.items[id] = installed
-	delete(c.stale, id)
-	return cloneMeta(installed), true
+	return cloneMeta(meta), c.storeLocked(id, meta, cacheableAppendMeta(id, meta))
 }
 
-// preferCurrent keeps a cached monotonic floor when a delayed candidate is not
-// newer, without changing the candidate's provenance.
-func (c *channelMetaCache) preferCurrent(id ch.ChannelID, candidate ch.Meta) (ch.Meta, bool) {
+// selectForApply keeps a cached monotonic floor when a delayed candidate is
+// not newer, without changing the candidate's provenance.
+func (c *channelMetaCache) selectForApply(id ch.ChannelID, candidate ch.Meta, readStarted uint64) (ch.Meta, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	current, ok := c.items[id]
-	if ok && !appendMetaNewer(current, candidate) {
-		return cloneMeta(current), false
+	entry := c.items[id]
+	if entry != nil && !entry.allows(candidate, readStarted) {
+		return ch.Meta{}, false
+	}
+	if entry != nil && entry.known && !appendMetaNewer(entry.floor.view(id), candidate) {
+		return cloneMeta(entry.floor.view(id)), true
 	}
 	return cloneMeta(candidate), true
 }
@@ -138,14 +397,19 @@ func appendMetaNewer(current ch.Meta, candidate ch.Meta) bool {
 func (c *channelMetaCache) invalidateUsedMeta(id ch.ChannelID, used ch.Meta) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.items == nil {
+	entry := c.items[id]
+	if entry == nil {
 		return false
 	}
-	current, ok := c.items[id]
-	if !ok || !sameUsedAppendMeta(current, used) {
+	if !entry.known {
+		c.recordInvalidationLocked(entry, routeVersionOf(used))
 		return false
 	}
-	return c.markStaleLocked(id)
+	if !sameUsedAppendMeta(entry.floor.view(id), used) {
+		return false
+	}
+	c.recordInvalidationLocked(entry, routeVersionOf(entry.floor.view(id)))
+	return markAppendMetaStale(entry)
 }
 
 // invalidateAuthority marks a cached version stale only when every supplied
@@ -153,27 +417,39 @@ func (c *channelMetaCache) invalidateUsedMeta(id ch.ChannelID, used ch.Meta) boo
 func (c *channelMetaCache) invalidateAuthority(id ch.ChannelID, leader ch.NodeID, epoch uint64, leaderEpoch uint64, routeGeneration uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.items == nil {
+	entry := c.items[id]
+	if entry == nil {
 		return false
 	}
-	meta, ok := c.items[id]
-	if !ok || meta.Leader != leader || meta.Epoch != epoch || meta.LeaderEpoch != leaderEpoch ||
-		(routeGeneration == 0 && meta.RouteGeneration != 0) ||
-		(routeGeneration != 0 && meta.RouteGeneration != routeGeneration) {
+	if !entry.known {
+		c.recordInvalidationLocked(entry, appendRouteVersion{epoch: epoch, leaderEpoch: leaderEpoch, generation: routeGeneration, leader: leader})
 		return false
 	}
-	return c.markStaleLocked(id)
+	if entry.floor.leader != leader || entry.floor.epoch != epoch ||
+		entry.floor.leaderEpoch != leaderEpoch || entry.floor.generation != routeGeneration {
+		return false
+	}
+	c.recordInvalidationLocked(entry, routeVersionOf(entry.floor.view(id)))
+	return markAppendMetaStale(entry)
 }
 
-// markStaleLocked records one exact invalidation while the caller holds mu.
-func (c *channelMetaCache) markStaleLocked(id ch.ChannelID) bool {
-	if c.stale == nil {
-		c.stale = make(map[ch.ChannelID]struct{})
+func (c *channelMetaCache) recordInvalidationLocked(entry *appendMetaEntry, version appendRouteVersion) {
+	if !entry.reloadable || (!entry.known && !c.evicted) || version.leader == 0 {
+		return
 	}
-	if _, exists := c.stale[id]; exists {
+	if entry.invalidated == (appendRouteVersion{}) || entry.invalidated == version ||
+		appendMetaNewer(entry.invalidated.meta(), version.meta()) {
+		entry.invalidated = version
+		entry.invalidation++
+	}
+}
+
+// markAppendMetaStale records one exact invalidation while the caller holds mu.
+func markAppendMetaStale(entry *appendMetaEntry) bool {
+	if entry.floor.stale {
 		return false
 	}
-	c.stale[id] = struct{}{}
+	entry.floor.stale = true
 	return true
 }
 

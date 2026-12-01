@@ -3,6 +3,8 @@ package channelappend
 import (
 	"context"
 	"sync"
+
+	"github.com/WuKongIM/WuKongIM/pkg/observability/sendtrace"
 )
 
 const (
@@ -15,6 +17,12 @@ const (
 type Future struct {
 	done chan struct{}
 	once sync.Once
+	// rpcTrace is optional observation ownership, fixed before enqueue. It never
+	// owns cancellation, admission or post-commit reservations.
+	rpcTrace *submissionTrace
+	// rpcReference is an immutable explicit entry declaration, never a context
+	// or a guess from nil trace ownership. It stays with this original Future.
+	rpcReference *sendtrace.RPCReference
 
 	mu      sync.Mutex
 	results []SendBatchItemResult
@@ -83,6 +91,7 @@ func (f *Future) complete(results []SendBatchItemResult) {
 		f.closed = true
 		onDone := f.onDone
 		f.mu.Unlock()
+		f.finishRPCTrace()
 		close(f.done)
 		if onDone != nil {
 			onDone()
@@ -173,6 +182,7 @@ func (f *Future) finish() {
 		f.closed = true
 		onDone := f.onDone
 		f.mu.Unlock()
+		f.finishRPCTrace()
 		close(f.done)
 		if onDone != nil {
 			onDone()

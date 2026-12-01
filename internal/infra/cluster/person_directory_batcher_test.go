@@ -13,8 +13,8 @@ import (
 
 func TestPersonDirectoryBatcherUsesBoundedCollectionWindowAndBatch(t *testing.T) {
 	batcher := newPersonDirectoryBatcher(&recordingPersonDirectoryBatchNode{}, nil)
-	if batcher.collectWait != 50*time.Millisecond {
-		t.Fatalf("collect wait = %v, want 50ms", batcher.collectWait)
+	if batcher.collectWait != time.Millisecond {
+		t.Fatalf("collect wait = %v, want 1ms", batcher.collectWait)
 	}
 	if batcher.targetItems != 32 || personDirectoryBatchMaxItems != 128 {
 		t.Fatalf("target/max batch items = %d/%d, want 32/128", batcher.targetItems, personDirectoryBatchMaxItems)
@@ -123,7 +123,7 @@ func TestPersonDirectoryBatcherEmitsCompletedWaveBeforeSlowSiblingBatch(t *testi
 	for i := range admissions {
 		admissions[i] = personDirectoryBatchAdmission{ctx: context.Background(), mutation: testPersonDirectoryMutation(i)}
 	}
-	waves := make(chan []personDirectoryBatchOutcome, 2)
+	waves := make(chan []personDirectoryBatchOutcome, len(admissions))
 	done := make(chan struct{})
 	go func() {
 		batcher.ensureBatchWaves(admissions, func(wave []personDirectoryBatchOutcome) {
@@ -132,27 +132,46 @@ func TestPersonDirectoryBatcherEmitsCompletedWaveBeforeSlowSiblingBatch(t *testi
 		close(done)
 	}()
 
-	select {
-	case wave := <-waves:
-		if got := directoryOutcomeIndexes(wave); !equalInts(got, []int{0, 1}) {
-			t.Fatalf("first completed wave indexes = %v, want [0 1]", got)
+	seen := make([]bool, len(admissions))
+	awaitSet := func(phase string, want [4]bool) {
+		t.Helper()
+		// Completion waves group currently ready waiters, not atomic durable
+		// batches. Keep one original deadline across every fragment in this phase.
+		deadline := time.NewTimer(time.Second)
+		defer deadline.Stop()
+		for remaining := 2; remaining > 0; {
+			select {
+			case wave := <-waves:
+				if len(wave) == 0 {
+					t.Fatalf("%s admission emitted an empty wave", phase)
+				}
+				for _, outcome := range wave {
+					if outcome.index < 0 || outcome.index >= len(admissions) || !want[outcome.index] || seen[outcome.index] {
+						t.Fatalf("%s admission emitted unexpected or duplicate index %d", phase, outcome.index)
+					}
+					if outcome.err != nil {
+						t.Fatalf("%s admission failed at index %d", phase, outcome.index)
+					}
+					seen[outcome.index] = true
+					remaining--
+				}
+			case <-deadline.C:
+				t.Fatalf("%s durable batch did not complete under its original deadline", phase)
+			}
 		}
-	case <-time.After(time.Second):
-		t.Fatal("fast durable batch was held behind slow sibling")
 	}
+	awaitSet("fast", [4]bool{true, true, false, false})
 	releaseOnce.Do(func() { close(releaseSlow) })
-	select {
-	case wave := <-waves:
-		if got := directoryOutcomeIndexes(wave); !equalInts(got, []int{2, 3}) {
-			t.Fatalf("second completed wave indexes = %v, want [2 3]", got)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("slow durable batch did not complete after release")
-	}
+	awaitSet("slow", [4]bool{false, false, true, true})
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("wave admission did not join all owned work")
+	}
+	select {
+	case <-waves:
+		t.Fatal("directory admission emitted an extra wave after all four results")
+	default:
 	}
 }
 
@@ -409,24 +428,24 @@ type stagedIntraBatchPersonDirectoryBatchNode struct {
 	releaseSlow <-chan struct{}
 }
 
-func (n *stagedIntraBatchPersonDirectoryBatchNode) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, error)) {
+func (n *stagedIntraBatchPersonDirectoryBatchNode) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	if len(tasks) > 0 {
-		emit(0, nil)
+		emit(0, testDirectoryFence(), nil)
 	}
 	if len(tasks) < 2 {
 		return
 	}
 	select {
 	case <-ctx.Done():
-		emit(1, ctx.Err())
+		emit(1, metadb.PersonDirectoryAppendFence{}, ctx.Err())
 	case <-n.releaseSlow:
-		emit(1, nil)
+		emit(1, testDirectoryFence(), nil)
 	}
 }
 
 func (n *stagedIntraBatchPersonDirectoryBatchNode) AdmitPersonDirectoryTasks(ctx context.Context, tasks []metadb.PersonDirectoryTask) []error {
 	results := make([]error, len(tasks))
-	n.AdmitPersonDirectoryTaskWaves(ctx, tasks, func(index int, err error) { results[index] = err })
+	n.PreparePersonDirectoryTaskWaves(ctx, tasks, func(index int, _ metadb.PersonDirectoryAppendFence, err error) { results[index] = err })
 	return results
 }
 
@@ -445,7 +464,7 @@ func (n *stagedPersonDirectoryBatchNode) AdmitPersonDirectoryTasks(ctx context.C
 	return results
 }
 
-func (n *stagedPersonDirectoryBatchNode) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, error)) {
+func (n *stagedPersonDirectoryBatchNode) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	emitPersonDirectoryAdmissionResults(n.AdmitPersonDirectoryTasks(ctx, tasks), emit)
 }
 
@@ -459,7 +478,7 @@ func (n *partialPersonDirectoryBatchNode) AdmitPersonDirectoryTasks(_ context.Co
 	return results
 }
 
-func (n *partialPersonDirectoryBatchNode) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, error)) {
+func (n *partialPersonDirectoryBatchNode) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	emitPersonDirectoryAdmissionResults(n.AdmitPersonDirectoryTasks(ctx, tasks), emit)
 }
 
@@ -480,7 +499,7 @@ func (n *blockingPersonDirectoryBatchNode) AdmitPersonDirectoryTasks(ctx context
 	return results
 }
 
-func (n *blockingPersonDirectoryBatchNode) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, error)) {
+func (n *blockingPersonDirectoryBatchNode) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	emitPersonDirectoryAdmissionResults(n.AdmitPersonDirectoryTasks(ctx, tasks), emit)
 }
 
@@ -497,13 +516,13 @@ func (n *recordingPersonDirectoryBatchNode) AdmitPersonDirectoryTasks(_ context.
 	return results
 }
 
-func (n *recordingPersonDirectoryBatchNode) AdmitPersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, error)) {
+func (n *recordingPersonDirectoryBatchNode) PreparePersonDirectoryTaskWaves(ctx context.Context, tasks []metadb.PersonDirectoryTask, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	emitPersonDirectoryAdmissionResults(n.AdmitPersonDirectoryTasks(ctx, tasks), emit)
 }
 
-func emitPersonDirectoryAdmissionResults(results []error, emit func(int, error)) {
+func emitPersonDirectoryAdmissionResults(results []error, emit func(int, metadb.PersonDirectoryAppendFence, error)) {
 	for i, err := range results {
-		emit(i, err)
+		emit(i, testDirectoryFence(), err)
 	}
 }
 
@@ -530,4 +549,8 @@ func directoryOutcomeIndexes(outcomes []personDirectoryBatchOutcome) []int {
 		indexes[i] = outcome.index
 	}
 	return indexes
+}
+
+func testDirectoryFence() metadb.PersonDirectoryAppendFence {
+	return metadb.PersonDirectoryAppendFence{ChannelEpoch: 1, LeaderEpoch: 1, RouteGeneration: 1, DirectoryGeneration: 1}
 }

@@ -43,6 +43,9 @@ remote node read or action
 
 ## Invariants and Failure Semantics
 
+- The browser checks the public, uncached `GET /manager/auth-status` before
+  entering the Manager UI. Disabled authentication serves setup instructions
+  and registers only the status endpoint. Other management and MCP requests return 403.
 - With authentication enabled, `GET /manager/login` publicly returns only the
   configured `guest` credentials with `Cache-Control: no-store`; POST performs
   login. Protected Manager routes use their declared resource permission.
@@ -57,6 +60,8 @@ remote node read or action
   accepted work and preserve idempotent/no-op results as `200`.
 - Missing, stale, partial, or unavailable distributed evidence remains unknown
   or unsafe; it is never projected as zero, healthy, or safe to remove.
+- Channel metadata responses expose lifecycle `status` separately from Leader
+  `runtime_status` and `runtime_node_id`; unknown residency is never inactive.
 - Latest-message scan saturation returns the stable
   `latest_messages_backpressured` error with retry guidance; general
   unavailability remains `service_unavailable`.

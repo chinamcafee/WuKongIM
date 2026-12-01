@@ -25,7 +25,8 @@ func TestConfigExamplesLoadThroughStrictProductionParser(t *testing.T) {
 		formal.Thresholds.Timeline.Checkpoint != 24*time.Hour || formal.Thresholds.Timeline.Final != 72*time.Hour ||
 		formal.Thresholds.MinimumDataFilesystemBytes != 500_000_000_000 ||
 		formal.Thresholds.Resource.MinimumLoadFilesystemBytes != 200_000_000_000 ||
-		formal.Thresholds.DiskSafeStopFreePercent != 5 {
+		formal.Thresholds.DiskSafeStopFreePercent != 5 ||
+		formal.Thresholds.Latency.FirstAttemptTimeout != 5*time.Second || formal.Thresholds.Latency.HotAttemptTimeout != 2*time.Second {
 		t.Fatalf("formal example drifted: %+v", formal)
 	}
 	rehearsal, err := LoadConfig(filepath.Join(root, "rehearsal.yaml"))
@@ -46,7 +47,8 @@ func TestConfigExamplesLoadThroughStrictProductionParser(t *testing.T) {
 	}
 	if local.Profile != ProfileLocal || local.Mode != ModeSoak || local.Workload.Sync.CompletedCoverage != 0 ||
 		local.Workload.OnlineUsers != 2_500 || local.Workload.BootstrapLoginsPerSecond != 200 ||
-		local.Workload.NewUsersPerDay != 250_000 || local.Thresholds.Timeline.Warmup != 10*time.Minute ||
+		local.Workload.NewUsersPerDay != 250_000 || local.Workload.SendRatePerSecond != 500 ||
+		local.Workload.MaxGlobalBurst != 1_000 || local.Thresholds.Timeline.Warmup != 10*time.Minute ||
 		local.Thresholds.Resource.MinimumLoadFilesystemBytes != 10_000_000_000 ||
 		local.Thresholds.Latency.HotSendACK.P99 != 400*time.Millisecond ||
 		local.Workload.MaxChannelsPerNode != 50_000 ||

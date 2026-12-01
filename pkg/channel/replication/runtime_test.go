@@ -419,6 +419,15 @@ func TestRuntimeRetainsEveryFollowerRepairWhenExecutionQueueIsSaturated(t *testi
 	router.mu.Lock()
 	router.rejectAllReplicate[2] = false
 	router.mu.Unlock()
+
+	runtimes[1].repairs.mu.Lock()
+	for _, authority := range authorities {
+		if runtimes[1].repairs.pending[runtimeRepairKey{channel: authority.Key, follower: 2}] == nil {
+			t.Errorf("missing retained repair for exact Channel %s and follower 2", authority.Key)
+		}
+	}
+	runtimes[1].repairs.mu.Unlock()
+
 	releaseAll()
 	waitForRuntimeReplicaBatchLEO(t, stores[2], authorities, 1)
 }
@@ -653,19 +662,36 @@ func (r *runtimeTestRouter) exchange(ctx context.Context, from, target ch.NodeID
 			}
 		}
 	}
-	if len(batch.Items) == 1 && batch.Items[0].Kind == ExchangeReplicate && r.rejectReplicate[target] > 0 {
-		r.rejectReplicate[target]--
-		item := batch.Items[0]
-		r.mu.Unlock()
-		return ExchangeBatchResult{Version: ExchangeVersion, Items: []ExchangeItemResult{{
-			RequestID: item.RequestID, Replicate: ReplicateResult{Status: ReplicateBackpressured},
-		}}}, nil
+	// Faults target replication items, independent of legal peer batch coalescing.
+	result := ExchangeBatchResult{Version: ExchangeVersion, Items: make([]ExchangeItemResult, len(batch.Items))}
+	forward := ExchangeBatch{Version: batch.Version, Priority: batch.Priority}
+	positions := make([]int, 0, len(batch.Items))
+	for index, item := range batch.Items {
+		if item.Kind == ExchangeReplicate && r.rejectReplicate[target] > 0 {
+			r.rejectReplicate[target]--
+			result.Items[index] = ExchangeItemResult{
+				RequestID: item.RequestID, Replicate: ReplicateResult{Status: ReplicateBackpressured},
+			}
+			continue
+		}
+		forward.Items = append(forward.Items, item)
+		positions = append(positions, index)
 	}
 	r.mu.Unlock()
+	if len(forward.Items) == 0 {
+		return result, nil
+	}
 	if server == nil {
 		return ExchangeBatchResult{}, ch.ErrNotReady
 	}
-	return server.Handle(ctx, from, batch)
+	forwarded, err := server.Handle(ctx, from, forward)
+	if err != nil {
+		return ExchangeBatchResult{}, err
+	}
+	for index, position := range positions {
+		result.Items[position] = forwarded.Items[index]
+	}
+	return result, nil
 }
 
 type runtimeTestLink struct {

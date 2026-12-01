@@ -226,7 +226,8 @@ func loadFormalRuntimeEnvelope(cfg chatlifecycle.Config, now time.Time) (*formal
 			itemsValid = false
 		}
 	}
-	budgetBoundsValid := limit == hardLimit && stop == operationalStop
+	// Immutable requests retain the fixed cleanup reserve when lowering the ceiling.
+	budgetBoundsValid := limit > hardLimit-operationalStop && limit <= hardLimit && stop == limit-(hardLimit-operationalStop)
 	if directRepair {
 		budgetBoundsValid = limit > 0 && stop > 0 && stop < limit
 	}
@@ -327,7 +328,7 @@ func (r *productionFormalChainRunner) Run(ctx context.Context) (chatLifecycleRun
 	formalOutput := filepath.Join(r.outputDir, "formal")
 	formalPath := filepath.Join(formalOutput, "final.json")
 	formalResult := r.coordinator.Run(ctx, r.cfg)
-	formalReport, err := chatlifecycle.ReadReport(formalPath)
+	formalReport, err := chatlifecycle.ReadCurrentReport(formalPath)
 	if err != nil {
 		return coordinatorRunResult(formalResult, formalPath), errors.New("formal-chain formal report unavailable")
 	}
@@ -370,7 +371,7 @@ func (r *productionFormalChainRunner) Run(ctx context.Context) (chatLifecycleRun
 	}
 	capacityResult := capacityCoordinator.Run(ctx, capacityCfg)
 	capacityReportPath := filepath.Join(capacityOutput, "final.json")
-	capacityReport, err := chatlifecycle.ReadReport(capacityReportPath)
+	capacityReport, err := chatlifecycle.ReadCurrentReport(capacityReportPath)
 	if err != nil {
 		result := coordinatorRunResult(capacityResult, capacityReportPath)
 		result.Summary = formalSummary + result.Summary

@@ -80,6 +80,9 @@ thresholds:
     any_minute_first_attempt_failure: {max_failures: 1, per_attempts: 1000, operator: "<="}
   latency:
     hot_sendack: {p99: 400ms, p999: 1s}
+    # Keep the hot retry wait separate from the original SEND budget and percentile SLOs.
+    hot_attempt_timeout: 2s
+    first_attempt_timeout: 5s
     cold: {p99: 2s, p999: 5s}
     sync: {p99: 1s, p999: 3s}
     single_anomaly: 10s
@@ -101,7 +104,7 @@ thresholds:
     max_hot_replica_lag_entries: 64
     leader_imbalance_percent: 20
     leader_imbalance_for: 10m
-  timeline: {warmup: 2h, checkpoint: 24h, final: 72h}
+  timeline: {latency_warmup: 10m, warmup: 2h, checkpoint: 24h, final: 72h}
 capacity:
   aged_checkpoint: {reference: "", completed: false, passed: false, duration: 0s}
   start_rate_per_second: 2000

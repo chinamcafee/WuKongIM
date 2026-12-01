@@ -5,39 +5,40 @@ description: Manager、Node transport、MCP、Cloud View、插件、Webhook 和 
 
 本页回答“源码里还有哪些入口”。它是边界清单，不把内部接口升级为公共兼容承诺。
 
-## Manager：112 条私有路由
+## Manager：113 条私有路由
 
 权威注册点是 `internal/access/manager/server.go`、`backups.go` 和 `restore.go`。
 
 | 分组 | 数量 | `auth_on=true` 权限 | `auth_on=false` |
 | --- | ---: | --- | --- |
-| Operations MCP endpoint | 1 | 独立 MCP Bearer | 独立 MCP Bearer |
-| Login info | 1 | 公开已配置的 guest 凭据 | 不注册 |
-| Login | 1 | 固定用户登录 | 不注册 |
-| Permissions | 1 | `cluster.permission:r` | 无权限门槛 |
-| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | 失败关闭 |
-| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | 无权限门槛 |
-| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | 无权限门槛 |
-| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | 无权限门槛 |
-| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | 无权限门槛 |
-| Application log read | 3 | `cluster.log:r` | 无权限门槛 |
-| Database inspect | 3 | `cluster.db:r` | 无权限门槛 |
-| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | 无权限门槛 |
-| Migration read | 2 | `cluster.channel:r` | 无权限门槛 |
-| Connection read | 2 | `cluster.connection:r` | 无权限门槛 |
-| Webhook config / outbox read / replay | 2 / 1 | `cluster.webhook:r` / `cluster.webhook:w` | 无权限门槛 |
-| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | 无权限门槛 |
-| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | 无权限门槛 |
-| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | 读无门槛；写失败关闭 |
-| Restore write | 2 | 精确 `cluster.restore:w` | 失败关闭 |
+| 认证状态 | 1 | 公开 | 公开 |
+| Operations MCP endpoint | 1 | 独立 MCP Bearer | 拒绝访问 |
+| Login info | 1 | 公开已配置的 guest 凭据 | 拒绝访问 |
+| Login | 1 | 固定用户登录 | 拒绝访问 |
+| Permissions | 1 | `cluster.permission:r` | 拒绝访问 |
+| MCP read / write | 2 / 5 | `cluster.mcp:r` / `cluster.mcp:w` | 拒绝访问 |
+| Node read / write | 9 / 12 | `cluster.node:r` / `cluster.node:w` | 拒绝访问 |
+| Slot read / write | 3 / 3 | `cluster.slot:r` / `cluster.slot:w` | 拒绝访问 |
+| Controller read / write | 6 / 3 | `cluster.controller:r` / `cluster.controller:w` | 拒绝访问 |
+| Diagnostics read / write | 4 / 2 | `cluster.diagnostics:r` / `cluster.diagnostics:w` | 拒绝访问 |
+| Application log read | 3 | `cluster.log:r` | 拒绝访问 |
+| Database inspect | 3 | `cluster.db:r` | 拒绝访问 |
+| Channel read / write | 8 / 12 | `cluster.channel:r` / `cluster.channel:w` | 拒绝访问 |
+| Migration read | 2 | `cluster.channel:r` | 拒绝访问 |
+| Connection read | 2 | `cluster.connection:r` | 拒绝访问 |
+| Webhook config / outbox read / replay | 3 | `cluster.webhook:r` | 拒绝访问 |
+| Plugin read / write | 3 / 5 | `cluster.plugin:r` / `cluster.plugin:w` | 拒绝访问 |
+| User read / write | 3 / 4 | `cluster.user:r` / `cluster.user:w` | 拒绝访问 |
+| Backup read / write | 2 / 7 | `cluster.backup:r` / `cluster.backup:w` | 写失败关闭 |
+| Restore write | 2 | 精确 `cluster.restore:w` | 拒绝访问 |
 
-合计 `112`。`POST /manager/slots/leader-transfer-plan` 是只生成计划的读权限路由。`ANY /mcp` 的 MCP Handler 实际只接受 POST，拒绝非空 Origin；其余 Manager 路由使用开放 CORS。完整 method/path 集合由 `lib/api-surface-contracts.ts` 保存并由源码测试校验。
+合计 `113`。`POST /manager/slots/leader-transfer-plan` 是只生成计划的读权限路由。`ANY /mcp` 的 MCP Handler 实际只接受 POST，拒绝非空 Origin；其余 Manager 路由使用开放 CORS。完整 method/path 集合由 `lib/api-surface-contracts.ts` 保存并由源码测试校验。
 
 `GET /manager/login` 仅向登录页返回已配置的 `guest` 凭据，并设置 `Cache-Control: no-store`；其他账号保持私有。
 
 `GET /manager/nodes/:node_id/config/toml` 返回版本化、脱敏的启动 TOML 文档，使用相同的 `cluster.node:r` 读取权限。
 
-## Node transport：78 个共享编号
+## Node transport：81 个共享编号
 
 受众是 **cluster-internal**。共享 TCP transport 没有逐调用 Bearer 或 TLS 身份；只有加入流程检查 Join Token，其余调用信任集群路由和隔离网络。
 
@@ -67,6 +68,9 @@ description: Manager、Node transport、MCP、Cloud View、插件、Webhook 和 
 | `105` | `mqtt_will_dispatch` |
 | `106` | `slot_mqtt_metadata` |
 | `107` | `mqtt_owner` |
+| `108` | `presence_control` |
+| `109` | `person_directory_prepare` |
+| `110` | `channel_replication_control` |
 | `200` | `slot_device_cmd_cursors` |
 
 ID `16` 是退役保留项，ID `20` 是删除功能的保留项，均不得复用。默认 Slot proxy 使用已晋升的 `79/80/83/84/85/87/89/200`；默认身份处理器仅接受 `get_device`，不开放用户读取或扫描；身份元数据使用 `87`，避免原来的 `4` 与 `channel_pull_hint` 冲突。通用但非默认的 Slot Store 仍声明私有 `47/53`，这些仍不能视为稳定目录。这些协议只能进入“不稳定内部合同”页，不能生成伪 OpenAPI 路径。
@@ -77,7 +81,6 @@ ID `16` 是退役保留项，ID `20` 是删除功能的保留项，均不得复�
 | --- | --- | --- |
 | Operations MCP `POST /mcp` | `cluster_health`, `node_inspect`, `slot_inspect`, `channel_runtime_inspect`, `controller_tasks_query`, `metrics_query_range`, `logs_search`, `logs_context`, `diagnostics_query`, `config_read_redacted`, `backup_inspect`, `pprof_analyze` | `wko_*` 专用 Bearer；Manager JWT 无效；拒绝非空 Origin；除有界 `pprof_analyze` 外只读 |
 | Cloud Analysis MCP `POST /mcp` | `run_inspect`, `cluster_snapshot`, `workload_inspect`, `metrics_query_range`, `logs_search`, `logs_context`, `diagnostics_query`, `task_audits_query`, `trace_start`, `trace_query`, `profile_capture`, `profile_top`, `profile_list`, `config_read_redacted` | 单个 live Run 的不可续期 Analysis Bearer；`trace_start` 和 `profile_capture` 是有界主动诊断 |
-| Review Check stdio MCP | `check_list`, `check_result`, `check_run` | 本机 stdio、无凭据；只执行命名检查，不接受任意命令、参数或路径 |
 
 Cloud Analysis Gateway 另有无认证 `GET /healthz`、无认证 `GET /self-check`，以及可选的 GitHub OIDC `POST /analysis/token`。它们都属于 **agent-internal**，不是业务集成 API。
 
@@ -87,9 +90,7 @@ Cloud View 是 Simulation Viewer 的无认证反向代理：`ANY /cloud-view/sta
 
 ## Agent 与 benchmark 控制面
 
-- `wkissueagent`：`reconcile-github`, `recover-task`, `build-context`, `capture-candidate`, `verify-candidate`, `mint-app-token`, `publish-candidate`。
-- `wkreviewagent`：`normalize-review-result`, `reconcile-github`, `recover-review`, `build-context`, `verify-baseline`, `validate-review-result`, `validate-explanation`, `append-state`, `publish-review`。
-- `wkreviewcheck`：`go-format`, `go-mod-tidy`, `web`, `demo`, `docs`, `docs-integration`, `three-node`。
+- `wkcicheck`：`go-vet`, `flow-doc-contracts`, `agent-artifact-contracts`, `skill-focused-contracts`, `go-format`, `go-mod-tidy`, `web`, `demo`, `docs`, `docs-integration`, `three-node`, `gofail-e2e`, `e2e-shard-1`, `e2e-shard-2`, `e2e-shard-3`, `e2e-shard-4`。
 - Generic benchmark worker：14 条 `/healthz`、`/v1/*` 控制路由；除 Health 外要求 Control Token，或显式启用 insecure control。
 - Chat-lifecycle worker：12 条 `/healthz`、`/v1/info`、`/v1/chat-lifecycle/*` 路由；包括 Health 在内全部要求 Bearer。
 

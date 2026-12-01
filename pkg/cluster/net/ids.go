@@ -165,6 +165,14 @@ const (
 	RPCSlotMQTTMetadata uint8 = 106 + iota
 	// RPCMQTTOwner requests exact MQTT owner execution quiescence.
 	RPCMQTTOwner
+	// RPCPresenceControl proves capability and commits bounded Presence generations.
+	RPCPresenceControl
+	// RPCPersonDirectoryPrepare waits for source-owned person discovery preparation.
+	RPCPersonDirectoryPrepare
+	// RPCChannelReplicationControl answers the Channel replication capability
+	// probe that gates one-way activation of authority promises. Older nodes do
+	// not register it, so probing them fails closed.
+	RPCChannelReplicationControl
 )
 
 // RPCSlotCMDDeviceCursors is the fork-owned authoritative device CMD cursor read service.
@@ -172,6 +180,8 @@ const RPCSlotCMDDeviceCursors uint8 = 200
 
 func transportServiceAlias(serviceID uint8) string {
 	switch serviceID {
+	case RPCPersonDirectoryPrepare:
+		return "person directory prepare"
 	case MsgSlotRaft:
 		return "slot raft"
 	case MsgSlotRaftBatch:
@@ -298,6 +308,10 @@ func transportServiceAlias(serviceID uint8) string {
 		return "message update hint"
 	case RPCSlotMQTTMetadata:
 		return "slot mqtt metadata"
+	case RPCPresenceControl:
+		return "presence control"
+	case RPCChannelReplicationControl:
+		return "channel replication control"
 	case RPCMQTTOwner:
 		return "mqtt owner"
 	case RPCChannelMQTTSource:

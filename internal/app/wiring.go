@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	accessapi "github.com/WuKongIM/WuKongIM/internal/access/api"
 	accessgateway "github.com/WuKongIM/WuKongIM/internal/access/gateway"
@@ -33,6 +34,7 @@ import (
 	"github.com/WuKongIM/WuKongIM/internal/usecase/presence"
 	userusecase "github.com/WuKongIM/WuKongIM/internal/usecase/user"
 	"github.com/WuKongIM/WuKongIM/pkg/cluster"
+	metadb "github.com/WuKongIM/WuKongIM/pkg/db/meta"
 	"github.com/WuKongIM/WuKongIM/pkg/gateway"
 	goruntimeregistry "github.com/WuKongIM/WuKongIM/pkg/goroutine"
 	obsmetrics "github.com/WuKongIM/WuKongIM/pkg/metrics"
@@ -219,6 +221,7 @@ func (a *App) configureObservability(clusterCfg *cluster.Config) {
 		}, a.metrics.PrometheusRegistry()).MustRegister(a.goroutines)
 	}
 	clusterCfg.Goroutines = a.goroutines
+	clusterCfg.Transport.RPCTraceEvery = 0
 	if top != nil && a.cfg.Top.APIEnabled {
 		clusterCfg.Channel.Observer = combineChannelObservers(clusterCfg.Channel.Observer, topChannelObserver{top: top})
 		clusterCfg.Slots.Observer = combineSlotObservers(clusterCfg.Slots.Observer, topSlotObserver{top: top})
@@ -228,6 +231,11 @@ func (a *App) configureObservability(clusterCfg *cluster.Config) {
 	}
 	if a.cfg.Observability.Diagnostics.Enabled {
 		a.diagnostics = obsdiagnostics.NewStore(diagnosticsStoreOptions(a.cfg))
+		if every := a.cfg.Observability.Diagnostics.RPCSampleEvery; every != 0 {
+			clusterCfg.Transport.RPCTraceEvery = every
+			clusterCfg.Transport.Observer = combineTransportObservers(clusterCfg.Transport.Observer,
+				&rpcDiagnosticsObserver{store: a.diagnostics, nodeID: clusterCfg.NodeID})
+		}
 		clusterCfg.Slots.PreferredLeaderObserver = combinePreferredLeaderObservers(
 			clusterCfg.Slots.PreferredLeaderObserver,
 			&preferredLeaderDiagnosticsObserver{store: a.diagnostics, nodeID: clusterCfg.NodeID},
@@ -235,7 +243,8 @@ func (a *App) configureObservability(clusterCfg *cluster.Config) {
 		a.diagnosticsTracking = obsdiagnostics.NewTrackingRules(obsdiagnostics.TrackingRulesOptions{})
 		samplerOptions := diagnosticsSamplerOptions(a.cfg)
 		samplerOptions.TrackingRules = a.diagnosticsTracking
-		sink := obsdiagnostics.NewSendTraceSink(a.diagnostics, obsdiagnostics.NewSampler(samplerOptions))
+		a.attemptSummaries = obsdiagnostics.NewAttemptStore(obsdiagnostics.AttemptStoreOptions{Enabled: a.cfg.Observability.Diagnostics.AttemptLinkEnable, NodeID: diagnosticsNodeID(a.cfg)})
+		sink := obsdiagnostics.NewSendTraceSink(a.diagnostics, obsdiagnostics.NewSampler(samplerOptions)).WithAttemptStore(a.attemptSummaries)
 		if a.metrics != nil {
 			sink = sink.WithMetrics(a.metrics.Diagnostics)
 		}
@@ -257,6 +266,7 @@ func (a *App) ensureTopCollector(nodeID uint64, exposeProvider bool) *topCollect
 		return collector
 	}
 	collector := newTopCollector(topCollectorOptions{
+		MetricsOnly:     !a.cfg.Top.APIEnabled,
 		NodeID:          nodeID,
 		NodeName:        fmt.Sprintf("node-%d", nodeID),
 		CollectInterval: a.cfg.Top.CollectInterval,
@@ -336,6 +346,11 @@ func (a *App) wirePersonDirectoryProjector() error {
 		return fmt.Errorf("internal/app: wire person-directory projector: %w", err)
 	}
 	a.personDirectoryProjector = projector
+	if node, ok := a.cluster.(interface {
+		SetPersonDirectoryPreparation(func(context.Context, []metadb.PersonDirectoryTaskEntry) []error)
+	}); ok {
+		node.SetPersonDirectoryPreparation(projector.Prepare)
+	}
 	return nil
 }
 
@@ -359,6 +374,9 @@ func (a *App) wireChannels() {
 		if node, ok := a.cluster.(clusterinfra.ChannelMetadataNode); ok {
 			metadata := a.ensureChannelAppendMetadataCache()
 			store := clusterinfra.NewChannelMetadataStore(node, metadata, a.goroutines)
+			// Share directory admission with SEND so Stop and startup rollback
+			// join the same owner before closing cluster dependencies.
+			a.messageChannelStore = store
 			channelOptions := channelusecase.Options{
 				SendBanAudit:                  a.sendBanAuditObserver,
 				CommandChannelSuffix:          a.cfg.Message.CMDChannelSuffix,
@@ -369,6 +387,12 @@ func (a *App) wireChannels() {
 			if _, ok := node.(clusterinfra.ChannelMembershipNode); ok {
 				channelOptions.MembershipIndex = store
 				channelOptions.CommittedTail = store
+			}
+			if _, ok := node.(clusterinfra.PersonDirectoryNode); ok {
+				channelOptions.PersonDirectory = store
+			}
+			if conversationNode, ok := a.cluster.(clusterinfra.ConversationNode); ok {
+				channelOptions.MembershipActivation = clusterinfra.NewConversationStore(conversationNode)
 			}
 			a.channels = channelusecase.New(channelOptions)
 		}
@@ -398,30 +422,83 @@ func (a *App) wireConversations(conversationReadStore *clusterinfra.Conversation
 	}
 }
 
-func (a *App) wirePresence() {
+func (a *App) wirePresence() error {
 	if presenceNode, ok := a.cluster.(clusterinfra.PresenceNode); ok {
 		observer := presenceMetricsObserver{metrics: a.metrics}
 		recoveryNode, canRecover := a.cluster.(clusterinfra.PresenceRecoveryNode)
-		directory := authoritypresence.NewDirectory(authoritypresence.DirectoryOptions{LocalNodeID: presenceNode.NodeID(), RequireRecovery: canRecover})
+		generationNode, canFull := a.cluster.(clusterinfra.PresenceGenerationNode)
+		directory := authoritypresence.NewDirectory(authoritypresence.DirectoryOptions{LocalNodeID: presenceNode.NodeID(), RequireRecovery: canRecover || canFull})
 		a.presenceDirectory = directory
 		authority := clusterinfra.NewPresenceDirectoryAuthority(directory)
 		ownerActions := presenceOwnerActions{local: a.online}
 		ownerBootID := newOwnerBootID()
+		if canFull {
+			ownerBootID = generationNode.PresenceBootID()
+			if ownerBootID == 0 {
+				return fmt.Errorf("presence full protocol requires a nonzero process identity")
+			}
+		}
 		ownerReader := presence.NewOwnerRecovery(a.online, presenceNode.NodeID(), ownerBootID, func(target presence.RouteTarget) error {
 			return clusterinfra.ValidatePresenceTarget(presenceNode, target)
 		})
-		if canRecover {
-			authority.SetRecovery(presence.NewAuthorityRecovery(directory, clusterinfra.NewPresenceRecoveryOwners(recoveryNode, ownerReader)))
-		}
 		client := clusterinfra.NewPresenceAuthorityClient(presenceNode, authority)
+		var fullAuthority *presenceFullAuthority
+		var fullOwner *presence.OwnerGeneration
+		if canFull {
+			fullAuthority = &presenceFullAuthority{}
+			source := clusterinfra.NewPresenceGenerationAdapter(generationNode, nil)
+			fullOwner = presence.NewOwnerGenerationWithChecks(a.online, presenceNode.NodeID(), ownerBootID, source.ValidateOwnerBegin, source.CheckOwnerGeneration)
+			generationOwners := clusterinfra.NewPresenceGenerationAdapter(generationNode, fullOwner)
+			client.SetGenerationAuthority(fullAuthority)
+			a.reopenPresenceRecovery = func() {
+				slots := presence.NewSlotRecovery(directory, source, generationOwners)
+				callers := presence.NewAuthorityRecoveryWithOptions(slots, slots, presence.RecoveryOptions{
+					ResultCensus: a.cfg.Observability.Diagnostics.Enabled && a.cfg.Observability.Diagnostics.RPCSampleEvery != 0,
+				})
+				a.presenceRecovery = &presenceFullRecovery{callers: callers, slots: slots}
+				fullAuthority.current.Store(slots)
+				authority.SetRecovery(callers)
+				if a.metrics != nil {
+					a.metrics.Presence.SetRecoverySnapshot(func() obsmetrics.PresenceRecoverySnapshot {
+						return obsmetrics.PresenceRecoverySnapshot(callers.Stats())
+					})
+				}
+			}
+			a.reopenPresenceRecovery()
+		} else if canRecover {
+			a.reopenPresenceRecovery = func() {
+				recovery := presence.NewAuthorityRecoveryWithOptions(directory, clusterinfra.NewPresenceRecoveryOwners(recoveryNode, ownerReader), presence.RecoveryOptions{
+					ResultCensus: a.cfg.Observability.Diagnostics.Enabled && a.cfg.Observability.Diagnostics.RPCSampleEvery != 0,
+				})
+				a.presenceRecovery = recovery
+				authority.SetRecovery(recovery)
+				if a.metrics != nil {
+					a.metrics.Presence.SetRecoverySnapshot(func() obsmetrics.PresenceRecoverySnapshot {
+						return obsmetrics.PresenceRecoverySnapshot(recovery.Stats())
+					})
+				}
+			}
+			a.reopenPresenceRecovery()
+		}
 		client.SetLocalOwner(ownerActions)
 		if a.metrics != nil {
 			client.SetEndpointLookupObserver(observer)
 		}
 		a.presenceAuthorityClient = client
-		adapter := accessnode.New(accessnode.Options{Authority: authority, Owner: ownerActions, OwnerRoutes: ownerReader, Logger: a.logger.Named("node")})
-		presenceNode.RegisterRPC(accessnode.PresenceAuthorityRPCServiceID, nodeRPCHandlerFunc(adapter.HandlePresenceAuthorityRPC))
-		presenceNode.RegisterRPC(accessnode.PresenceOwnerRPCServiceID, nodeRPCHandlerFunc(adapter.HandlePresenceOwnerRPC))
+		nodeOptions := accessnode.Options{Authority: authority, Owner: ownerActions, OwnerRoutes: ownerReader, Logger: a.logger.Named("node")}
+		if canFull {
+			nodeOptions.GenerationAuthority = fullAuthority
+			nodeOptions.GenerationOwner = fullOwner
+		}
+		adapter := accessnode.New(nodeOptions)
+		presenceNode.RegisterRPC(accessnode.PresenceAuthorityRPCServiceID, classifiedNodeRPCHandler{handle: adapter.HandlePresenceAuthorityRPC, readOnly: accessnode.PresenceAuthorityReadOnly})
+		presenceNode.RegisterRPC(accessnode.PresenceOwnerRPCServiceID, classifiedNodeRPCHandler{handle: adapter.HandlePresenceOwnerRPC, readOnly: accessnode.PresenceOwnerReadOnly, traceOperation: accessnode.PresenceOwnerTraceOperation})
+		if canFull {
+			if err := generationNode.EnablePresenceProtocol(1); err != nil {
+				return fmt.Errorf("activate presence generation protocol: %w", err)
+			}
+		}
+		var ownerSequence atomic.Uint64
 		if a.presence == nil {
 			a.presence = presence.New(presence.Options{
 				Local:                a.online,
@@ -430,6 +507,7 @@ func (a *App) wirePresence() {
 				OnlineStatusObserver: a.webhookPresence,
 				OwnerNodeID:          presenceNode.NodeID(),
 				OwnerBootID:          ownerBootID,
+				OwnerSeq:             func(string) uint64 { return ownerSequence.Add(1) },
 				HashSlot: func(uid string) (uint16, error) {
 					target, err := client.ResolveRouteTarget(uid)
 					if err != nil {
@@ -456,6 +534,7 @@ func (a *App) wirePresence() {
 			})
 		}
 	}
+	return nil
 }
 
 func (a *App) wireManagerConnectionRPC() {
@@ -550,6 +629,9 @@ func (a *App) wireManagerChannelRPC() {
 		ChannelBusinessReader: clusterinfra.NewChannelBusinessReader(channelNode),
 	})
 	adapter := accessnode.New(accessnode.Options{ManagerChannels: service, Logger: a.logger.Named("node")})
+	if observerNode, ok := a.cluster.(clusterinfra.ManagementChannelObservationNode); ok {
+		adapter.SetManagerChannelObservations(clusterinfra.NewManagementChannelObserver(observerNode))
+	}
 	registrar.RegisterRPC(accessnode.ManagerChannelRPCServiceID, nodeRPCHandlerFunc(adapter.HandleManagerChannelRPC))
 }
 
@@ -862,7 +944,10 @@ func (a *App) wireMessages() {
 			messageOpts.SendHook = a.plugins
 		}
 		if channelNode, ok := a.cluster.(clusterinfra.ChannelMetadataNode); ok {
-			channelStore := clusterinfra.NewChannelMetadataStore(channelNode, a.ensureChannelAppendMetadataCache(), a.goroutines)
+			channelStore := a.messageChannelStore
+			if channelStore == nil {
+				channelStore = clusterinfra.NewChannelMetadataStore(channelNode, a.ensureChannelAppendMetadataCache(), a.goroutines)
+			}
 			a.messageChannelStore = channelStore
 			messageOpts.PermissionStore = channelStore
 			if _, ok := channelNode.(clusterinfra.AuthoritativePermissionBatchNode); ok {
@@ -870,7 +955,7 @@ func (a *App) wireMessages() {
 			}
 			messageOpts.ChannelState = channelStore
 			if _, ok := a.cluster.(clusterinfra.PersonDirectoryNode); ok && a.personDirectoryProjector != nil {
-				channelStore.SetPersonDirectoryWake(a.personDirectoryProjector.Wake)
+				messageOpts.PersonDirectory = channelStore
 			}
 		}
 		if readNode, ok := a.cluster.(clusterinfra.ChannelMessageReadNode); ok {
@@ -1001,6 +1086,7 @@ func (a *App) wireAPI() {
 			InternalCredentialReplayWindow: a.cfg.API.InternalCredentialReplayWindow,
 			InternalCredentialMaxBatchSize: a.cfg.API.InternalCredentialMaxBatchSize,
 			DeviceCredentials:              a.users,
+			SendAttempts:                   a,
 			GoroutineSnapshot: func() any {
 				return a.goroutines.Snapshot()
 			},
@@ -1213,6 +1299,9 @@ func (a *App) newManagerManagement() accessmanager.Management {
 		}
 		if runtimeNode, ok := a.cluster.(clusterinfra.ChannelRuntimeMetaPointNode); ok {
 			opts.ChannelRuntimeMetaPoint = clusterinfra.NewChannelRuntimeMetaPointReader(runtimeNode)
+		}
+		if observerNode, ok := a.cluster.(clusterinfra.ManagementChannelObservationNode); ok {
+			opts.ChannelObservations = clusterinfra.NewManagementChannelObserver(observerNode)
 		}
 		if migrationNode, ok := a.cluster.(clusterinfra.ChannelMigrationStoreNode); ok {
 			opts.ChannelMigration = clusterinfra.NewChannelMigrationStore(migrationNode)

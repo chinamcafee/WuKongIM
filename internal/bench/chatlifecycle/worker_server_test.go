@@ -241,7 +241,7 @@ func TestWorkerServerLifecycleReheatRejectsFenceMissingAndHonorsCancellation(t *
 	}
 }
 
-func TestWorkerServerAdvertisesWorkerProtocolV10(t *testing.T) {
+func TestWorkerServerAdvertisesWorkerProtocolV16(t *testing.T) {
 	t.Parallel()
 
 	server, err := NewWorkerServer(WorkerServerConfig{
@@ -265,8 +265,8 @@ func TestWorkerServerAdvertisesWorkerProtocolV10(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &info); err != nil {
 		t.Fatalf("decode info: %v", err)
 	}
-	if info.ProtocolVersion != 10 {
-		t.Fatalf("protocol version = %d, want 10", info.ProtocolVersion)
+	if info.ProtocolVersion != 19 {
+		t.Fatalf("protocol version = %d, want 19", info.ProtocolVersion)
 	}
 }
 
@@ -855,12 +855,16 @@ func TestWorkerEngineGenerationFactoryComposesExistingEngineWithoutIO(t *testing
 	engineGeneration.engine.lifecycleMu.Unlock()
 	engineGeneration.verifier.sendMu.Lock()
 	recordWorkerLatency(&engineGeneration.verifier.hotSendackLatency, 2*time.Second)
+	recordLatencyThresholdCounters(&engineGeneration.verifier.hotSendackThresholds, 2*time.Second)
 	engineGeneration.verifier.sendMu.Unlock()
 	engineGeneration.verifier.recvMu.Lock()
 	recordWorkerLatency(&engineGeneration.verifier.recvackLatency, 50*time.Millisecond)
 	engineGeneration.verifier.recvMu.Unlock()
 	engineGeneration.verifier.sendMu.Lock()
 	engineGeneration.verifier.sendCounters.firstAttempts = 101
+	engineGeneration.verifier.sendCounters.firstAttemptDeadlines = 95
+	engineGeneration.verifier.sendCounters.firstAttemptDeadlineResolved = 90
+	engineGeneration.verifier.sendCounters.firstAttemptTimeouts = 4
 	engineGeneration.verifier.sendCounters.firstAttemptFailures = 2
 	engineGeneration.verifier.sendCounters.terminal = 3
 	engineGeneration.verifier.sendCounters.terminalReasons = TerminalSendSnapshot{
@@ -892,6 +896,9 @@ func TestWorkerEngineGenerationFactoryComposesExistingEngineWithoutIO(t *testing
 	}
 	if snapshot.Harness.LifecycleApprovalRejections != (LifecycleApprovalRejectionSnapshot{ActivityFence: 2, Deadline: 1}) {
 		t.Fatalf("worker lifecycle approval rejection projection = %+v", snapshot.Harness.LifecycleApprovalRejections)
+	}
+	if counts := deadlineWireCounts(t, snapshot.Messages); counts != [3]uint64{95, 90, 4} {
+		t.Fatalf("worker deadline projection = %v", counts)
 	}
 	if snapshot.Messages.FirstAttempts != 101 || snapshot.Messages.FirstAttemptFailures != 2 ||
 		snapshot.Messages.Terminal != 3 || snapshot.Messages.TerminalReasons != (TerminalSendSnapshot{
@@ -1240,6 +1247,7 @@ func TestWorkerEngineGenerationBootstrapsBeforeTrafficAndUsesAssignedGeneration(
 		if traffic.Generated.Primary == 0 || traffic.Generated.Primary > uint64(localBurst) {
 			t.Fatalf("generation %d primary = %d, want 1..%d", generation, traffic.Generated.Primary, localBurst)
 		}
+		waitForEngineAdmissions(t, engineGeneration.engine)
 		packets := sessions.sentPackets()
 		if len(packets) == 0 {
 			t.Fatalf("generation %d released primary traffic without a WKProto SEND", generation)
@@ -1252,7 +1260,7 @@ func TestWorkerEngineGenerationBootstrapsBeforeTrafficAndUsesAssignedGeneration(
 			if checkpointErr != nil {
 				t.Fatalf("churn checkpoint: %v", checkpointErr)
 			}
-			if !workerEvidenceHasCode(churn.Evidence, FailureCodeOfferedLoadUnderDelivery) {
+			if !feedbackEvidenceHasUnderDeliveryCode(churn.Evidence) {
 				t.Fatalf("traffic stopped again after churn instead of recording classified evidence: %+v", churn)
 			}
 		}

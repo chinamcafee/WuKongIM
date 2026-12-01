@@ -7,7 +7,7 @@ RUN_DIR=""
 BASE_PORT=15000
 READY_TIMEOUT=120
 STOP_AFTER=0
-SEND_RATE=100
+SEND_RATE=500
 MEASURE_SECONDS=0
 WARMUP_SECONDS=60
 HOT_SENDACK_P99_MS=400
@@ -76,7 +76,7 @@ usage() {
 #   --base-port PORT    First port in a reserved 64-port range (default 15000).
 #   --ready-timeout S   Readiness deadline in seconds (default 120).
 #   --stop-after S      Request graceful coordinator stop after S seconds; 0 waits.
-#   --send-rate N       Offered SEND rate per second (default 100).
+#   --send-rate N       Offered SEND rate per second (default 500).
 #   --measure-seconds S After warmup, measure for S seconds; 0 keeps legacy mode.
 #   --warmup-seconds S  Traffic warmup before a measured step (default 60).
 #   --drain-timeout S   Maximum graceful drain in seconds (default 90).
@@ -89,6 +89,33 @@ usage() {
 
 log() { printf '[chat-lifecycle-shakeout] %s\n' "$*"; }
 die() { printf '[chat-lifecycle-shakeout] ERROR: %s\n' "$*" >&2; exit 1; }
+
+log_terminal_verdict_summary() {
+  # Display only bounded codes and counters from the existing report. This is
+  # diagnostic output, never another qualification gate or an exit-code source.
+  local summary
+  if summary="$(jq -sce '
+    def code: select(type == "string" and test("^[a-z][a-z0-9_]{0,63}$"));
+    def counter: select(type == "number" and . >= 0 and . <= 18446744073709551615 and . == floor);
+    select(length == 1) | .[0] |
+    (.verdict.outcome | code) as $outcome |
+    (.verdict.cause | if . == null or . == "" then "none" else code end) as $cause |
+    (.thresholds.latency.hot_sendack.p99 | counter) as $limit |
+    (.latency.hot_sendack.count | counter) as $count |
+    (.latency.hot_sendack.sum_nanos | counter) as $sum |
+    (.messages.sent | counter) as $sent |
+    (.messages.send_acknowledged | counter) as $acknowledged |
+    {outcome: $outcome, cause: $cause,
+     hot_sendack_p99_limit_ms: ($limit / 1000000),
+     hot_sendack_count: $count,
+     hot_sendack_mean_ms: (if $count > 0 then $sum / $count / 1000000 else null end),
+     sent: $sent, acknowledged: $acknowledged}
+  ' "$REPORT_DIR/final.json" 2>/dev/null)"; then
+    log "terminal report summary: $summary"
+  else
+    log 'terminal report summary: unavailable'
+  fi
+}
 
 require_uint() {
   local name="$1" value="$2"
@@ -339,23 +366,27 @@ sed \
 	-e "s/__WK_WORKER_1__/$(worker_port 1)/g" -e "s/__WK_WORKER_2__/$(worker_port 2)/g" -e "s/__WK_WORKER_3__/$(worker_port 3)/g" \
 	-e "s/__WK_HOST_METRICS_1__/$(host_metrics_port 1)/g" -e "s/__WK_HOST_METRICS_2__/$(host_metrics_port 2)/g" -e "s/__WK_HOST_METRICS_3__/$(host_metrics_port 3)/g" \
 	-e "s/__WK_LOAD_HOST_METRICS__/$(load_host_metrics_port)/g" \
-	-e "s/send_rate_per_second: 100/send_rate_per_second: $SEND_RATE/" \
-	-e "s/max_global_burst: 200/max_global_burst: $((SEND_RATE * 2))/" \
+	-e "s/send_rate_per_second: 500/send_rate_per_second: $SEND_RATE/" \
+	-e "s/max_global_burst: 1000/max_global_burst: $((SEND_RATE * 2))/" \
 	-e "s/hot_sendack: {p99: 400ms, p999: 1s}/hot_sendack: {p99: ${HOT_SENDACK_P99_MS}ms, p999: 1s}/" \
   "$ROOT_DIR/configs/wkbench/chat-lifecycle/local-shakeout.yaml" >"$LIFECYCLE_CONFIG"
 
 if (( MEASURE_SECONDS > 0 )); then
   checkpoint_milliseconds=$((WARMUP_SECONDS * 1000 + 1))
   final_seconds=$((WARMUP_SECONDS + MEASURE_SECONDS + GRACEFUL_STOP_TIMEOUT + 60))
+  measured_timeline="timeline: {latency_warmup: ${WARMUP_SECONDS}s, warmup: ${WARMUP_SECONDS}s, checkpoint: ${checkpoint_milliseconds}ms, final: ${final_seconds}s}"
   # The local staircase owns its post-drain rate verdict. Recovered first-attempt
   # failures remain in evidence but must not trigger the formal evaluator's
   # immediate terminal decision before the fixed measured interval completes.
   sed \
-    -e "s/timeline: {warmup: 10m, checkpoint: 20m, final: 30m}/timeline: {warmup: ${WARMUP_SECONDS}s, checkpoint: ${checkpoint_milliseconds}ms, final: ${final_seconds}s}/" \
+    -e "s/timeline: {latency_warmup: 10m, warmup: 10m, checkpoint: 20m, final: 30m}/$measured_timeline/" \
     -e 's/overall_first_attempt_failure: {max_failures: 1, per_attempts: 10000, operator: "<"}/overall_first_attempt_failure: {max_failures: 1, per_attempts: 1, operator: "<="}/' \
     -e 's/any_minute_first_attempt_failure: {max_failures: 1, per_attempts: 1000, operator: "<="}/any_minute_first_attempt_failure: {max_failures: 1, per_attempts: 1, operator: "<="}/' \
     "$LIFECYCLE_CONFIG" >"$LIFECYCLE_CONFIG.next"
   mv "$LIFECYCLE_CONFIG.next" "$LIFECYCLE_CONFIG"
+  # A changed template must not silently retain its longer evidence timeline.
+  rendered_timeline="$(awk '/^[[:space:]]*timeline:/ { sub(/^[[:space:]]*/, ""); print }' "$LIFECYCLE_CONFIG")"
+  [[ "$rendered_timeline" == "$measured_timeline" ]] || die 'measured local timeline derivation failed: explicit latency/resource warmup and checkpoint are required'
 fi
 
 sha256_file() {
@@ -692,6 +723,7 @@ start_service() {
     WK_MANAGER_LISTEN_ADDR="127.0.0.1:$(manager_port "$node")" \
     WK_GATEWAY_LISTENERS="$gateway_listeners" \
     WK_PLUGIN_SOCKET_PATH="${TMPDIR:-/tmp}/wkcl-$$-$node.sock" \
+    WK_TOP_API_ENABLE=false \
     WK_METRICS_ENABLE=true \
     WK_DEBUG_API_ENABLE=true \
     WK_BENCH_API_ENABLE=true \
@@ -882,8 +914,18 @@ wait_url host-metrics-load "http://127.0.0.1:$(load_host_metrics_port)/healthz"
 printf 'observed_at_utc\tphase\tnode\tstatus\n' >"$EVIDENCE_DIR/timeline.tsv"
 printf 'observed_at_utc\trun_id\tsample\tnode\tstatus\tcompaction_count\tcompactions_in_progress\tsnapshot_files\tsnapshot_bytes\tsnapshot_identity\tsnapshot_inventory\n' >"$STORAGE_OVERLAP_FILE"
 
+timeline_observed_at() {
+  # Boundaries and metric rows share subsecond precision so adjacent samples
+  # cannot round backward or exclude a cut already observed before shutdown.
+  jq -nr '
+    now as $now |
+    ($now | floor | strftime("%Y-%m-%dT%H:%M:%S")) + "." +
+      (($now * 1000000 | floor) % 1000000 | tostring | ("000000" + .)[-6:]) + "Z"
+  '
+}
+
 record_timeline_boundary() {
-  printf '%s\t%s\tboundary\tcomplete\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" >>"$EVIDENCE_DIR/timeline.tsv"
+  printf '%s\t%s\tboundary\tcomplete\n' "$(timeline_observed_at)" "$1" >>"$EVIDENCE_DIR/timeline.tsv"
 }
 
 record_timeline_boundary_at() {
@@ -1281,7 +1323,7 @@ capture_consistent_service_metric_target() {
 capture_service_metrics() {
   local phase="$1" node destination observed status host_name index storage_observed row_file
   local -a capture_pids=() capture_names=() storage_pids=()
-  observed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  observed="$(timeline_observed_at)"
   for node in 1 2 3; do
     destination="$METRICS_DIR/node-$node-$phase.prom"
     if [[ "$phase" == before || "$phase" == after ]]; then
@@ -1309,7 +1351,7 @@ capture_service_metrics() {
     (( WAIT_CHILD_STATUS == 0 )) || status=missing
     printf '%s\t%s\t%s\t%s\n' "$observed" "$phase" "${capture_names[$index]}" "$status" >>"$EVIDENCE_DIR/timeline.tsv"
   done
-  storage_observed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  storage_observed="$(timeline_observed_at)"
   for node in 1 2 3; do
     row_file="$EVIDENCE_DIR/snapshot-inventory/$phase-node-$node.row"
     "$STORAGE_OVERLAP_CAPTURE" \
@@ -1335,7 +1377,7 @@ capture_service_metrics() {
 capture_product_queue_metrics() {
   local phase="$1" node destination observed status index
   local -a capture_pids=() capture_names=()
-  observed="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  observed="$(timeline_observed_at)"
   for node in 1 2 3; do
     destination="$METRICS_DIR/node-$node-$phase.prom"
     capture_metric_target "http://127.0.0.1:$(api_port "$node")/metrics" 3 "$destination" &
@@ -1802,6 +1844,7 @@ if (( MEASURE_SECONDS > 0 )); then
   # logs/. Join every writer before computing the immutable step seal.
   stop_recorded_processes
   write_artifact_checksums
+  log_terminal_verdict_summary
   if [[ -s "$RUN_DIR/local-step.json" ]]; then
     log "local diagnostic result: $RUN_DIR/local-step.json (status $classifier_status)"
     if (( OPERATOR_SIGNAL_STATUS != 0 )) && [[ -z "$HARNESS_FAILURE_REASON" ]]; then
@@ -1812,6 +1855,7 @@ if (( MEASURE_SECONDS > 0 )); then
   fi
   die "local diagnostic classifier did not write local-step.json; coordinator status $coordinator_status"
 fi
+log_terminal_verdict_summary
 if [[ "$STOP_SENT" -eq 1 && "$coordinator_status" -eq 130 ]]; then
   [[ -f "$REPORT_DIR/final.json" ]] || die 'coordinator stopped without final.json'
   log "bounded shakeout stopped cleanly; final report: $REPORT_DIR/final.json"

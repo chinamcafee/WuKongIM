@@ -96,6 +96,13 @@ func (sm *StateMachine) applyMutation(next *state.ClusterState, raftIndex uint64
 		if stale, handled := handleTaskProgressRevisionMismatch(next, cmd); handled {
 			return stale
 		}
+	case command.KindEnsurePresenceOwnerSet, command.KindClaimPresenceGeneration:
+		if cmd.ExpectedRevision == nil || !next.PresenceBasisCurrent(cmd.PresenceBasis) {
+			return reject(ReasonPresenceNotReady)
+		}
+	case command.KindActivateChannelAuthorityPromise:
+		// Proofs are checked against the membership at apply time, so an
+		// unrelated revision bump (for example health) does not reject it.
 	case command.KindReportNodeHealth:
 		if cmd.ExpectedRevision != nil && *cmd.ExpectedRevision != currentRevision {
 			return reject(ReasonExpectedRevisionMismatch)
@@ -109,6 +116,13 @@ func (sm *StateMachine) applyMutation(next *state.ClusterState, raftIndex uint64
 		}
 	}
 
+	var previousRoster *state.PresenceBasis
+	if next.Presence != nil {
+		switch cmd.Kind {
+		case command.KindUpsertNode, command.KindUpdateControllerVoters, command.KindPromoteControllerVoter:
+			previousRoster = next.PresenceAdmissionBasis()
+		}
+	}
 	beforeTasks := cloneTasks(next.Tasks)
 	var result ApplyResult
 	switch cmd.Kind {
@@ -124,6 +138,12 @@ func (sm *StateMachine) applyMutation(next *state.ClusterState, raftIndex uint64
 		result = sm.applyReplaceScheduledBackupState(next, cmd)
 	case command.KindReplaceOpsMCPState:
 		result = sm.applyReplaceOpsMCPState(next, cmd)
+	case command.KindEnsurePresenceOwnerSet:
+		result = sm.applyEnsurePresenceOwnerSet(next, raftIndex, cmd)
+	case command.KindClaimPresenceGeneration:
+		result = sm.applyClaimPresenceGeneration(next, raftIndex, cmd)
+	case command.KindActivateChannelAuthorityPromise:
+		result = sm.applyActivateChannelAuthorityPromise(next, raftIndex, cmd)
 	case command.KindUpsertSlotAssignmentAndTask:
 		result = sm.applyUpsertSlotAssignmentAndTask(next, cmd)
 	case command.KindUpsertSlotReplicaMoveTask:
@@ -144,6 +164,9 @@ func (sm *StateMachine) applyMutation(next *state.ClusterState, raftIndex uint64
 		result = reject(ReasonInvalidCommand)
 	}
 	if result.Changed {
+		if previousRoster != nil && !next.PresenceRosterMatches(previousRoster) {
+			next.Presence.RosterRevision = raftIndex
+		}
 		transitions := taskTransitionsForCommand(raftIndex, raftTerm, cmd, beforeTasks, next.Tasks)
 		if len(transitions) > 0 {
 			result.TaskTransitions = transitions

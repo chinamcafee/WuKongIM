@@ -24,6 +24,8 @@ const (
 
 // hotLatencyDiagnosticCounters retains exact configured-threshold counts, not an interpolated percentile.
 type hotLatencyDiagnosticCounters struct {
+	// Percentile is explicit only for the opt-in P95 shape; legacy logs stay unchanged.
+	Percentile uint64 `json:"percentile,omitempty"`
 	LimitNanos uint64 `json:"limit_nanos"`
 	Count      uint64 `json:"count"`
 	AboveLimit uint64 `json:"above_limit"`
@@ -147,6 +149,8 @@ func (r *liveDiagnosticRecorder) Observe(at time.Time, cut CoordinatorCutKind, s
 		return err
 	}
 	r.writeLog(document, messages, r.hotLatencyCounters(snapshots))
+	// Optional diagnostics cannot replace the native observation outcome.
+	_ = r.writeAttemptLinkDiagnostics(at, snapshots, cut != CoordinatorCutTerminal)
 	if cut == CoordinatorCutTerminal {
 		return r.writeTerminalWorkerEvidence(at, snapshots)
 	}
@@ -156,17 +160,15 @@ func (r *liveDiagnosticRecorder) Observe(at time.Time, cut CoordinatorCutKind, s
 // Invalid latency input stays absent here; authoritative worker-evidence validation
 // retains responsibility for the failure stage and verdict.
 func (r *liveDiagnosticRecorder) hotLatencyCounters(snapshots []WorkerSnapshot) *hotLatencyDiagnosticCounters {
-	hot := newWorkerHistogramSnapshot()
-	for _, snapshot := range snapshots {
-		if err := addCoordinatorHistogram(&hot, snapshot.HotSendackLatency); err != nil {
-			return nil
-		}
-	}
-	counters, err := histogramThresholdCounters(hot, r.hotLimits)
+	counters, err := aggregateWorkerHotThresholds(snapshots, r.hotLimits)
 	if err != nil {
 		return nil
 	}
-	return &hotLatencyDiagnosticCounters{LimitNanos: uint64(counters.P99Limit), Count: counters.Count, AboveLimit: counters.AboveP99}
+	var percentile uint64
+	if r.hotLimits.P95 != 0 {
+		percentile = 95
+	}
+	return &hotLatencyDiagnosticCounters{Percentile: percentile, LimitNanos: uint64(counters.primaryLimit()), Count: counters.Count, AboveLimit: counters.primaryAbove()}
 }
 
 func (r *liveDiagnosticRecorder) writeLog(document liveDiagnosticStatus, messages WorkerMessageSnapshot, hot *hotLatencyDiagnosticCounters) {
@@ -312,7 +314,7 @@ func (r *liveDiagnosticRecorder) writeTerminalWorkerEvidence(at time.Time, snaps
 		RunID   string                                 `json:"run_id"`
 		At      time.Time                              `json:"at"`
 		Workers [coordinatorWorkerCount]workerEvidence `json:"workers"`
-	}{Schema: "wukongim/chat-lifecycle-worker-evidence/v1", RunID: r.runID, At: at}
+	}{Schema: "wukongim/chat-lifecycle-worker-evidence/v3", RunID: r.runID, At: at}
 	for _, snapshot := range snapshots {
 		if snapshot.RunID != r.runID || !validWorkerSnapshot(snapshot) {
 			return errProductionController
@@ -322,7 +324,57 @@ func (r *liveDiagnosticRecorder) writeTerminalWorkerEvidence(at time.Time, snaps
 			SnapshotSequence: snapshot.SnapshotSequence, Evidence: snapshot.Evidence,
 		}
 	}
-	return writeBoundedDiagnosticDocument(filepath.Join(filepath.Dir(r.path), "worker-evidence.json"), document, 1<<20)
+	if err := writeBoundedDiagnosticDocument(filepath.Join(filepath.Dir(r.path), "worker-evidence.json"), document, 1<<20); err != nil {
+		return err
+	}
+	// This optional post-join sidecar cannot alter the native terminal result.
+	// An absent/invalid sidecar remains unknown diagnostic attribution.
+	_ = r.writeTerminalDriverDiagnostics(at, snapshots)
+	_ = r.writeAttemptLinkDiagnostics(at, snapshots, false)
+	return nil
+}
+
+// writeTerminalDriverDiagnostics uses only final detached worker records. It
+// adds no live-cut logging, control request or I/O to Engine.Stop.
+func (r *liveDiagnosticRecorder) writeTerminalDriverDiagnostics(at time.Time, snapshots []WorkerSnapshot) error {
+	// Disabled or wholly unknown diagnostics must preserve the existing
+	// terminal path without marshaling, allocating or touching the filesystem.
+	enabled := false
+	for index := range snapshots {
+		snapshot := &snapshots[index]
+		if snapshot.Phase == WorkerPhaseFinal && snapshot.DriverDiagnostics != nil && validDriverDiagnostics(snapshot.DriverDiagnostics, snapshot.Generation) {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		return nil
+	}
+	type workerDriver struct {
+		WorkerID    uint64                     `json:"worker_id"`
+		Generation  uint64                     `json:"generation"`
+		Diagnostics *DriverDiagnosticsSnapshot `json:"driver_diagnostics"`
+	}
+	document := struct {
+		Schema  string                               `json:"schema"`
+		RunID   string                               `json:"run_id"`
+		At      time.Time                            `json:"at"`
+		Workers [coordinatorWorkerCount]workerDriver `json:"workers"`
+	}{Schema: "wukongim/chat-lifecycle-driver-diagnostics/v1", RunID: r.runID, At: at}
+	for _, snapshot := range snapshots {
+		diagnostics := snapshot.DriverDiagnostics
+		if snapshot.Phase != WorkerPhaseFinal || !validDriverDiagnostics(diagnostics, snapshot.Generation) {
+			diagnostics = nil
+		} else {
+			diagnostics = copyDriverDiagnostics(diagnostics)
+		}
+		document.Workers[snapshot.WorkerID] = workerDriver{WorkerID: snapshot.WorkerID, Generation: snapshot.Generation, Diagnostics: diagnostics}
+	}
+	body, err := json.Marshal(document)
+	if err != nil {
+		return err
+	}
+	return writeBoundedDiagnosticBytes(filepath.Join(filepath.Dir(r.path), "driver-diagnostics.json"), body, 64<<10)
 }
 
 // writeBoundedDiagnosticDocument atomically publishes a fixed-size status or
@@ -332,6 +384,12 @@ func writeBoundedDiagnosticDocument(path string, document any, maximumBytes int)
 	if err != nil {
 		return err
 	}
+	return writeBoundedDiagnosticBytes(path, body, maximumBytes)
+}
+
+// writeBoundedDiagnosticBytes preserves the same atomic, owner-only publication
+// for compact optional diagnostics and the existing indented native documents.
+func writeBoundedDiagnosticBytes(path string, body []byte, maximumBytes int) error {
 	body = append(body, '\n')
 	if len(body) > maximumBytes {
 		return errProductionController

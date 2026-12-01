@@ -19,8 +19,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/WuKongIM/WuKongIM/releases"><img src="https://img.shields.io/badge/status-v3%20beta-F15A3A?style=flat-square" alt="v3 beta"></a>
-  <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.25+"></a>
+  <a href="https://github.com/WuKongIM/WuKongIM/releases/tag/v3.0.0"><img src="https://img.shields.io/badge/release-v3.0.0-2EA44F?style=flat-square" alt="v3.0.0"></a>
+  <a href="./go.mod"><img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="Apache 2.0"></a>
 </p>
 
@@ -40,7 +40,7 @@ WuKongIM handles connections, message storage, synchronization, presence, and on
 | **Tools you can use immediately** | Six runnable demos, an embedded Manager, metrics, diagnostics, and backup tools. |
 
 > [!NOTE]
-> **v3 is in beta.** APIs, configuration, and durable formats may change. Review the [upgrade guidance](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) before changing versions; check installed packages with `wukongim version`.
+> **WuKongIM v3.0.0 is now generally available.** Review the [upgrade & migration guide](https://docs.githubim.com/en/server/operations/upgrade-and-migration/) before upgrading from v2 or an earlier v3 beta; check installed packages with `wukongim version`.
 
 ## Built with WuKongIM
 
@@ -58,7 +58,7 @@ Open the **[Demo home page](https://demo.githubim.com/)** to try all six demos i
 
 ### 1. Run the demos on your computer
 
-Requires **Go 1.25+**, **Node.js 22.12+ or 20.19+**, and **npm**. From a fresh checkout:
+Requires **Go 1.26+**, **Node.js 22.12+ or 20.19+**, and **npm**. From a fresh checkout:
 
 ```bash
 git clone https://github.com/WuKongIM/WuKongIM.git
@@ -138,7 +138,7 @@ You have now verified connection, sending, and online delivery in both direction
 <details>
 <summary><strong>Linux package quick start</strong> — install, initialize, and open Chat Demo</summary>
 
-The Preview package repository supports **amd64/x86_64** on Ubuntu 24.04, Debian 13, Rocky Linux 9, AlmaLinux 9, and RHEL 9. Requires systemd, sudo, and curl; Go is not required.
+The stable package repository supports **amd64/x86_64** on Ubuntu 24.04, Debian 13, Rocky Linux 9, AlmaLinux 9, and RHEL 9. Requires systemd, sudo, and curl; Go is not required.
 
 On the **Linux server**, install using your package manager:
 
@@ -152,7 +152,7 @@ sudo apt install -y wukongim
 ```bash
 # Rocky Linux / AlmaLinux / RHEL 9
 curl -fsSL https://packages.githubim.com/repo | sudo sh
-sudo dnf -y --disablerepo='*' --enablerepo=wukongim-preview makecache --refresh
+sudo dnf -y --disablerepo='*' --enablerepo=wukongim-stable makecache --refresh
 sudo dnf install -y wukongim
 ```
 
@@ -239,7 +239,7 @@ For published measurements, see the [conversation and messaging performance repo
 
 ## Build and contribute
 
-The repository pins **Go 1.25.11**. Follow the [configuration and startup guide](https://docs.githubim.com/en/server/configuration/) for source development.
+The repository pins **Go 1.26.10**. Follow the [configuration and startup guide](https://docs.githubim.com/en/server/configuration/) for source development.
 
 ```bash
 GOWORK=off go build ./cmd/wukongim ./cmd/wkcli

@@ -31,6 +31,9 @@ It does not own product business policy or expose engine-specific APIs.
 3. Snapshot and restore cover registered row, index, and system spans; restore
    installs isolated portable metadata, replays ordered Slot FSM commands, and
    verifies canonical digests.
+   Ordinary and semantic backup streams release their pinned view before
+   publishing terminal EOF/error. Close unblocks the writer and joins that
+   owner, including cancellation and repeated/concurrent Close.
 4. Active migration tasks expose bounded ID/type cursor pages over the existing
    index, allowing fair executor scheduling without changing stored encodings.
 5. Business Channel point reads use a fixed 8,192-entry LRU. Mutations and
@@ -41,7 +44,7 @@ It does not own product business policy or expose engine-specific APIs.
    even after failure. Late misses cannot fill a newer generation. Replica slices
    are cloned on return, and authority/routing checks remain outside storage.
 7. MQTT sessions separate lifetime/owner generations, revision and deadline pages;
-   ended rows retain UID binding. Optional Session column 30 records child reclamation; bounded intent pages precede atomic cursor/accounting/inflight range deletion. Index 3 discovers ended generations only after bounded historical backfill certifies table-22 System-1 coverage; kind 23 pins and strictly checks candidates. Same-batch range masks preserve replay grouping independence; newer lifetimes, source tombstones and Will remain. Subscription writes fence owner/revision and
+   ended rows retain UID binding. Optional Session column 30 records child reclamation; bounded intent pages precede atomic cursor/accounting/inflight range deletion. Index 3 discovers ended generations only after bounded historical backfill certifies table-22 System-1 coverage; kind 23 pins and strictly checks candidates. Missing coverage permits an empty primary table proved in that same snapshot; later rows still require coverage, and corrupt certificates/indexes fail closed. Same-batch range masks preserve replay grouping independence; newer lifetimes, source tombstones and Will remain. Subscription writes fence owner/revision and
    preserve generation on option replacement; child receipts prove exact retries.
    Delivery cursors separate backlog accounting, window admission and completion.
    Explicit cancellation Init and offline window release require closed intent; admission/ACK remain active-only and ordinary Init/Account keep their fences.
@@ -112,8 +115,12 @@ Metadata table 28 stores the one bounded, body-free MQTT storage ledger. Encoded
   Dedicated policy and optional Channel-info mutations return the previous policy
   from atomic same-batch apply for audit, without changing persisted rows; they observe same-batch state;
   ordinary user/channel upserts preserve policy. Permission snapshots return
-  policy-only user projections and point membership facts. Format 2 requires
+  policy-only user projections and point membership facts. Ready person facts also
+  return a complete runtime fence from the same snapshot, only for matching
+  directory generations and no active write fence. No new row format is added. Format 2 requires
   matching binaries; offline transfers preserve exact policy values and versions.
+
+- Format-1 startup conversion uses bounded synchronous batches and global System-7 progress. Legacy UID-person bans become User policies without losing credentials. Snapshot installation normalizes exact old User/Channel rows with batch-local user overlays; live decoders stay strict.
 
 ## Read First
 

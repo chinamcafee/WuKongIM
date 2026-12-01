@@ -844,17 +844,74 @@ type workerCLIConfig struct {
 
 func runWorkerConfig(cfg workerCLIConfig, stderr io.Writer) int {
 	if cfg.mode == workerModeChatLifecycle {
+		enableDriverDiagnostics, err := loadDriverDiagnosticsEnvironment()
+		if err != nil {
+			fmt.Fprintln(stderr, "chat lifecycle worker driver diagnostic configuration failed")
+			return exitConfig
+		}
+		enableDriverAdmission, err := loadDriverAdmissionDiagnosticsEnvironment(enableDriverDiagnostics)
+		if err != nil {
+			fmt.Fprintln(stderr, "chat lifecycle worker SDK admission diagnostic configuration failed")
+			return exitConfig
+		}
+		enableAttemptLinkDiagnostics, err := loadAttemptLinkDiagnosticsEnvironment()
+		if err != nil {
+			fmt.Fprintln(stderr, "chat lifecycle worker attempt diagnostic configuration failed")
+			return exitConfig
+		}
+		enableDriverCPU, err := loadDriverCPUDiagnosticsEnvironment(enableDriverDiagnostics)
+		if err != nil {
+			fmt.Fprintln(stderr, "chat lifecycle worker CPU diagnostic configuration failed")
+			return exitConfig
+		}
+		enableRuntimeTrace, err := loadWorkerRuntimeTraceEnvironment()
+		if err != nil {
+			fmt.Fprintln(stderr, "chat lifecycle worker runtime trace configuration failed")
+			return exitConfig
+		}
 		benchToken, err := chatlifecycle.LoadBenchToken()
 		if err != nil {
 			fmt.Fprintln(stderr, "chat lifecycle worker target credential configuration failed")
 			return exitConfig
 		}
+		diagnostics := chatlifecycle.WorkerDiagnosticOptions{
+			Driver: enableDriverDiagnostics, AttemptLink: enableAttemptLinkDiagnostics,
+			Admission: enableDriverAdmission,
+		}
+		if enableDriverCPU {
+			probe, probeErr := newDriverCPUClockProbe()
+			if probeErr != nil {
+				fmt.Fprintln(stderr, "chat lifecycle worker CPU diagnostic initialization failed")
+				return exitConfig
+			}
+			exporter, exportErr := newDriverCPUExporter(cfg.server.WorkDir, nil)
+			if exportErr != nil {
+				fmt.Fprintln(stderr, "chat lifecycle worker CPU diagnostic initialization failed")
+				return exitConfig
+			}
+			defer exporter.RequestStop()
+			diagnostics.CPUClockProbe, diagnostics.CPUReports = probe, exporter.Reports()
+		}
+		factory := chatlifecycle.NewEngineWorkerGenerationFactoryWithDiagnostics(benchToken, diagnostics)
+		var reportHarnessFailure func()
+		if enableRuntimeTrace {
+			runtimeTrace, traceErr := newWorkerRuntimeTrace(cfg.server.WorkDir, nil)
+			if traceErr != nil {
+				fmt.Fprintln(stderr, "chat lifecycle worker runtime trace initialization failed")
+				return exitConfig
+			}
+			// The process owns diagnostics; its existing worker exit path never
+			// waits for an export or recorder shutdown that may be blocked.
+			defer runtimeTrace.RequestStop()
+			reportHarnessFailure = runtimeTrace.NotifyHarnessFailure
+		}
 		workerServer, err := chatlifecycle.NewWorkerServer(chatlifecycle.WorkerServerConfig{
 			ControlToken: cfg.server.ControlToken,
-			Factory:      chatlifecycle.NewEngineWorkerGenerationFactory(benchToken),
+			Factory:      factory,
 			ReportGrantFailure: func(event chatlifecycle.WorkerGrantFailureEvent) {
 				_ = json.NewEncoder(stderr).Encode(event)
 			},
+			ReportHarnessFailure: reportHarnessFailure,
 		})
 		if err != nil {
 			fmt.Fprintln(stderr, "chat lifecycle worker configuration failed")
@@ -879,6 +936,32 @@ func runWorkerConfig(cfg workerCLIConfig, stderr io.Writer) int {
 		return exitConfig
 	}
 	return 0
+}
+
+// loadDriverDiagnosticsEnvironment reads one private worker-process opt-in.
+// It never enters workload configuration, assignments, thresholds or reports.
+func loadDriverDiagnosticsEnvironment() (bool, error) {
+	switch os.Getenv("WK_CHAT_LIFECYCLE_DRIVER_DIAGNOSTICS") {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, errors.New("invalid private driver diagnostic opt-in")
+	}
+}
+
+// loadWorkerRuntimeTraceEnvironment reads an independent worker-only opt-in.
+// It never changes assignments, native evidence, report fields or gates.
+func loadWorkerRuntimeTraceEnvironment() (bool, error) {
+	switch os.Getenv("WK_CHAT_LIFECYCLE_RUNTIME_TRACE") {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, errors.New("invalid private worker runtime trace opt-in")
+	}
 }
 
 var errChatLifecycleWorkerUnexpected = errors.New("chat lifecycle worker generation terminated unexpectedly")
@@ -941,4 +1024,17 @@ func finalizeWorkerConfig(cfg *workerCLIConfig) error {
 		return fmt.Errorf("--control-token is required unless --insecure-control=true")
 	}
 	return nil
+}
+
+// loadAttemptLinkDiagnosticsEnvironment is a private worker-only opt-in; it
+// never enters workload configuration, assignments, counters or thresholds.
+func loadAttemptLinkDiagnosticsEnvironment() (bool, error) {
+	switch os.Getenv("WK_CHAT_LIFECYCLE_ATTEMPT_LINK_DIAGNOSTICS") {
+	case "", "0", "false":
+		return false, nil
+	case "1", "true":
+		return true, nil
+	default:
+		return false, errors.New("invalid private attempt diagnostic opt-in")
+	}
 }

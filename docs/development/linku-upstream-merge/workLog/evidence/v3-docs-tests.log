@@ -1,0 +1,281 @@
+bun test v1.3.14 (0d9b296a)
+
+lib/api-specifications-contract.test.ts:
+(pass) API specification pages > provides every concise page in both locales [29.90ms]
+(pass) API specification pages > keeps the Specifications indexes locale-correct [0.33ms]
+(pass) API specification pages > lists the three complete OpenAPI contracts and three narrow profiles [11.66ms]
+(pass) API specification pages > labels the bounded EasySDK core supported while keeping the wider JSON-RPC surface experimental [2.79ms]
+(pass) API specification pages > records the source-defined v5 to v6 sequence-width change [3.51ms]
+
+lib/core-concepts-contract.test.ts:
+(pass) core concept content contract > keeps the overview focused on five application concepts [1.54ms]
+(pass) core concept content contract > introduces each concept through purpose and relationships before architecture details [1.21ms]
+
+lib/redirects.test.ts:
+(pass) legacy redirect seed > uses permanent, unique, locale-preserving mappings [0.50ms]
+(pass) legacy redirect seed > preserves the routes replaced by the reader-first core concepts [0.08ms]
+(pass) legacy redirect seed > routes the merged deployment chooser into the deployment entry [0.04ms]
+(pass) legacy redirect seed > routes the removed production checklist into the deployment entry [0.04ms]
+(pass) legacy redirect seed > routes withdrawn Kubernetes deployment pages into the deployment entry [0.15ms]
+(pass) legacy redirect seed > routes the merged product definition into the product overview [0.03ms]
+(pass) legacy redirect seed > routes legacy SDK overview and source discovery into the current SDK entry [0.03ms]
+(pass) legacy redirect seed > routes superseded SDK pages without retaining duplicate content [0.05ms]
+(pass) legacy redirect seed > preserves every deep link from the former full-SDK documentation [1.00ms]
+(pass) legacy redirect seed > routes the legacy EasySDK overview to its published counterpart [0.17ms]
+
+lib/navigation.test.ts:
+(pass) documentation navigation contract > exposes the agreed locales and documentation domains in order [0.10ms]
+(pass) documentation navigation contract > keeps the agreed first-level menu groups for every domain [0.06ms]
+(pass) documentation navigation contract > publishes the complete server architecture path [0.07ms]
+(pass) documentation navigation contract > publishes the complete guide foundation path [0.06ms]
+(pass) documentation navigation contract > publishes the complete scenario tutorial set [0.02ms]
+(pass) documentation navigation contract > publishes the JavaScript SDK tasks and API references [1.86ms]
+(pass) documentation navigation contract > publishes shared full-SDK concepts and protocol dictionaries [0.37ms]
+(pass) documentation navigation contract > publishes the release checklist and JavaScript advanced guidance [0.59ms]
+(pass) documentation navigation contract > publishes one task-oriented structure for every full SDK platform [4.38ms]
+(pass) documentation navigation contract > publishes EasySDK tutorials and the released-package runbook [1.31ms]
+(pass) documentation navigation contract > renders the published EasySDK group and tutorials without planned badges [0.25ms]
+(pass) documentation navigation contract > groups the full SDK platform guides under WuKongIMSDK [0.34ms]
+(pass) documentation navigation contract > keeps the Phase 16 trusted WuKongIM HTTP API management pages published [0.57ms]
+(pass) documentation navigation contract > publishes the complete Phase 18 API and protocol reference [1.64ms]
+(pass) documentation navigation contract > gives every bilingual menu item a unique canonical route [0.51ms]
+(pass) documentation navigation contract > indexes every currently published route in canonical order [0.61ms]
+(pass) documentation navigation contract > publishes every maintained route after the planned-document backlog is complete [0.21ms]
+(pass) documentation navigation contract > keeps the Phase 24 specification focused on Kubernetes deployment [4.35ms]
+(pass) documentation navigation contract > backs every published route with matching Chinese and English MDX [2.04ms]
+(pass) documentation navigation contract > never hides an existing MDX page behind planned or unknown navigation [40.66ms]
+(pass) documentation navigation contract > does not leave obsolete planned-backlog claims in published pages [94.33ms]
+(pass) documentation navigation contract > marks historical planned-route statements as phase boundaries [1.99ms]
+(pass) documentation navigation contract > keeps localized links in published pages on maintained routes [18.94ms]
+(pass) documentation navigation contract > builds a Fumadocs tree and top tabs from the same registry [0.60ms]
+(pass) documentation navigation contract > groups WuKongIM HTTP API operations by tag and shows their methods [3.02ms]
+(pass) documentation navigation contract > fails closed when MDX content is not marked as published [4.88ms]
+
+lib/release-version.test.ts:
+(pass) documentation release version > resolves the first exact release heading and ignores Unreleased [0.21ms]
+(pass) documentation release version > requires an expected release tag to match the latest heading [0.30ms]
+(pass) documentation release version > rejects missing, duplicate, and malformed release headings [0.09ms]
+(pass) documentation release version > replaces release and image tokens throughout a Markdown tree [0.06ms]
+(pass) documentation release version > accepts the repository Changelog as the production source [0.39ms]
+
+lib/easy-sdk-sync.test.mjs:
+(pass) Web SDK release-to-documentation proposal > bounds compatibility, rejects prereleases, and never downgrades [0.13ms]
+(pass) Web SDK release-to-documentation proposal > requires matching npm, tag, main ancestry and successful publisher identities [0.66ms]
+(pass) Web SDK release-to-documentation proposal > skips an existing open or closed version proposal before expensive verification [0.05ms]
+(pass) Web SDK release-to-documentation proposal > edits only the Web selection and refuses stale manifests [0.10ms]
+(pass) Web SDK release-to-documentation proposal > rejects failed, wrong-run, wrong-package or incomplete receipts [0.45ms]
+(pass) Web SDK release-to-documentation proposal > requires the full docs gate and matching document hashes before any write [0.50ms]
+(pass) Web SDK release-to-documentation proposal > leaves a changed main or an existing proposal untouched [0.13ms]
+(pass) Web SDK release-to-documentation proposal > creates only the three expected files on a dedicated branch, without force or merge [0.20ms]
+
+lib/api-copy-concision.test.ts:
+(pass) API copy concision > removes process-oriented boilerplate from reader-facing API pages [0.51ms]
+(pass) API copy concision > keeps generated tag indexes short in both locales [0.61ms]
+(pass) API copy concision > keeps client-protocol pages concise in both locales [0.50ms]
+(pass) API copy concision > keeps OpenAPI operation descriptions scannable [0.09ms]
+(pass) API copy concision > uses the concise default schema presentation [0.23ms]
+
+lib/api-surface-contracts.test.ts:
+(pass) operations HTTP surface > matches all four non-product base registrations [0.61ms]
+(pass) operations HTTP surface > matches every conditional Debug and Bench registration [0.84ms]
+(pass) operations HTTP surface > keeps retained SEND attempt queries behind a configured bearer [0.36ms]
+(pass) Manager private surface > matches all 113 registered method and path pairs [0.60ms]
+(pass) Manager private surface > publishes only authentication status when Manager authentication is disabled [0.33ms]
+(pass) cluster transport catalog > matches every shared Go transport symbol and numeric ID [0.60ms]
+(pass) cluster transport catalog > matches the protocol registry names and preserves reserved IDs [0.59ms]
+(pass) cluster transport catalog > promotes Slot identity reads while retaining remaining private catalog debt [0.21ms]
+(pass) MCP and agent-only contracts > matches Operations and Cloud Analysis MCP tool allowlists [0.26ms]
+(pass) MCP and agent-only contracts > matches the named CI check selectors [0.12ms]
+(pass) MCP and agent-only contracts > matches Cloud Analysis HTTP mounts [0.11ms]
+(pass) other private protocol inventories > matches plugin-host RPC paths and outbound webhook event names [0.15ms]
+(pass) other private protocol inventories > matches generic and chat-lifecycle worker controls [0.18ms]
+
+lib/native-deployment-contract.test.ts:
+(pass) native deployment publication contract > keeps the single-node quick start on the Linux package and systemd path [0.33ms]
+(pass) native deployment publication contract > keeps the deployment entry focused on the supported decision path [0.15ms]
+(pass) native deployment publication contract > keeps the Docker deployment path to two direct steps with run or Compose [0.57ms]
+(pass) native deployment publication contract > does not publish the removed Docker installer [0.11ms]
+(pass) native deployment publication contract > keeps Linux deployment to a concise package, configuration, and systemd path [0.41ms]
+(pass) native deployment publication contract > states the three-node readiness and Manager boundaries [0.25ms]
+
+lib/easy-sdk-tutorial-contract.test.ts:
+(pass) EasySDK first-message reader contract > zh: eight tutorials share discoverable, executable task paths [1.61ms]
+(pass) EasySDK first-message reader contract > zh: examples retain ownership, safe output and bounded displays [0.38ms]
+(pass) EasySDK first-message reader contract > zh: alternatives follow the main path and known server limits remain [0.49ms]
+(pass) EasySDK first-message reader contract > en: eight tutorials share discoverable, executable task paths [1.18ms]
+(pass) EasySDK first-message reader contract > en: examples retain ownership, safe output and bounded displays [0.27ms]
+(pass) EasySDK first-message reader contract > en: alternatives follow the main path and known server limits remain [0.25ms]
+(pass) EasySDK first-message reader contract > bilingual pages retain the same code-block sequence [0.92ms]
+(pass) EasySDK first-message reader contract > historical results retain independent package/server/harness identities [1.02ms]
+
+lib/product-http-messaging-openapi.test.ts:
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > publishes exactly one trusted-backend message-sending operation [0.36ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > contracts only the ordinary durable request shape [0.23ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > models the HTTP-200 protocol result and all runtime HTTP failures [0.20ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > keeps the contract aligned with route, DTO, and error mapping source [0.20ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > provides concise Chinese overlays for the public contract [0.13ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > publishes the exact contract through a static route [0.19ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > generates and localizes one Fumadocs operation page [2.56ms]
+(pass) WuKongIM HTTP API message-sending OpenAPI contract > exports the request, result, and error boundary to Markdown and search [3.57ms]
+
+lib/easy-sdk-version.test.ts:
+(pass) EasySDK version selections > rejects floating versions, prereleases, malformed pins and unknown tokens [0.23ms]
+(pass) EasySDK version selections > transforms prose, code, links and MDX card attributes [0.08ms]
+(pass) EasySDK version selections > a version-only upgrade updates both locales without rewriting historical evidence [3.33ms]
+(pass) EasySDK version selections > C++ source, registry and tool pins are independent of the package version [0.07ms]
+(pass) EasySDK version selections > Chinese and English reference the same current metadata [0.87ms]
+
+lib/site-experience.test.ts:
+(pass) documentation site experience > uses a safe configurable canonical origin and normalized trailing slashes [0.30ms]
+(pass) documentation site experience > marks preview pages noindex without weakening published production pages [0.04ms]
+(pass) documentation site experience > derives honest publication counts for every home-page domain [0.42ms]
+(pass) documentation site experience > renders an application-developer entry to the JavaScript golden path [9.68ms]
+(pass) documentation site experience > orders runtime and topology as one deployment path [0.33ms]
+(pass) documentation site experience > prefills a localized GitHub documentation issue with page context [0.34ms]
+(pass) documentation site experience > reports broken internal routes while ignoring external links and fragments [0.27ms]
+(pass) documentation site experience > requires every published client route to ship a distinct static RSC payload [0.10ms]
+(pass) documentation site experience > checks basic page landmarks, heading structure, language, and image text alternatives [0.08ms]
+
+lib/service-openapi.test.ts:
+(pass) service OpenAPI contracts > keeps the Operations contract aligned with API registration and stability [0.45ms]
+(pass) service OpenAPI contracts > records exact Top query defaults and root response fields [0.07ms]
+(pass) service OpenAPI contracts > keeps the OpenAPI webhook set and payload branches source-aligned [0.23ms]
+(pass) service OpenAPI contracts > loads localized Operations and Webhook schemas in Fumadocs [1.48ms]
+(pass) service OpenAPI contracts > renders Operations and Webhooks with the shared Fumadocs component [0.41ms]
+(pass) service OpenAPI contracts > publishes both contracts as static JSON routes [0.24ms]
+
+lib/resource-links.test.ts:
+(pass) resource links > keeps the zh resource menu aligned with public endpoints [0.14ms]
+(pass) resource links > keeps the en resource menu aligned with public endpoints [0.01ms]
+
+lib/product-http-management-openapi.test.ts:
+(pass) WuKongIM HTTP API management OpenAPI integration > keeps the golden-path operation whitelist fixed at exactly three operations [0.02ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > publishes the reviewed channel and canonical-conversation whitelist only [0.41ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > keeps the published whitelist attached to current WuKongIM HTTP API registrations [0.23ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > marks every operation trusted-backend-only with reviewed non-browser examples [0.39ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > pins bounded Conversation fields and the real compatibility error shapes [0.78ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > localizes the two operation groups from one management contract [2.26ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > renders every narrow-profile operation from the complete Fumadocs contract [2.19ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > exports one operation and its nested schemas to each LLM page [3.88ms]
+(pass) WuKongIM HTTP API management OpenAPI integration > retains the narrow management profile while the complete reference publishes its exclusions [0.74ms]
+
+lib/client-protocol-contracts.test.ts:
+(pass) client protocol contracts > matches every current Go FrameType name and value [0.34ms]
+(pass) client protocol contracts > separates the public core from codec-only and reserved frames [0.05ms]
+(pass) client protocol contracts > calibrates codec-only and reserved scopes against Go codec and terminal authorities [0.43ms]
+(pass) client protocol contracts > keeps DISCONNECT direction separate from its unpublished product scope [0.12ms]
+(pass) client protocol contracts > aligns fail-closed publication rules with decoder and Gateway defaults [0.26ms]
+(pass) client protocol contracts > matches current codec, version, and session limits [0.28ms]
+(pass) client protocol contracts > matches the authenticated product ingress frame switch [0.10ms]
+(pass) client protocol contracts > keeps connection lifecycle claims aligned with Gateway authentication [0.46ms]
+(pass) client protocol contracts > renders a bilingual LLM-friendly packet table [0.08ms]
+
+lib/json-rpc-schema.test.ts:
+(pass) experimental JSON-RPC schema > publishes the bounded EasySDK core while keeping other RPC methods experimental [0.03ms]
+(pass) experimental JSON-RPC schema > covers every decoded inbound method and every encoded outbound frame [0.05ms]
+(pass) experimental JSON-RPC schema > matches the permissive Go parser instead of the stale checked-in schema [0.66ms]
+(pass) experimental JSON-RPC schema > validates runtime response exclusivity and the fixed pong result [38.91ms]
+(pass) experimental JSON-RPC schema > validates the released Android JSON-text SEND payload shape [15.90ms]
+(pass) experimental JSON-RPC schema > publishes the schema from a deterministic static route [1.35ms]
+
+lib/integrator-guides-contract.test.ts:
+(pass) shared protocol dictionary contracts > keeps exact Channel Type values aligned with the Go wire authority [0.35ms]
+(pass) shared protocol dictionary contracts > keeps device categories and levels aligned with protocol constants [0.33ms]
+(pass) shared protocol dictionary contracts > keeps message header and setting bits aligned with codec authorities [0.16ms]
+(pass) shared protocol dictionary contracts > renders source-checked dictionaries into machine-readable Markdown [0.16ms]
+
+lib/gateway-token-auth-docs.test.ts:
+(pass) Gateway token-authentication documentation > keeps the secure default prominent in configuration pages [0.67ms]
+(pass) Gateway token-authentication documentation > publishes the exact-match behavior across configuration and protocol guidance [0.29ms]
+
+lib/send-ban-openapi.test.ts:
+(pass) publishes both policy scopes with typed CAS and unavailable outcomes [0.12ms]
+(pass) send-ban schemas preserve strict flags, unknown-field rejection and decimal uint64 CAS [27.57ms]
+(pass) documents precise send-ban response fields without numeric policy versions [4.83ms]
+(pass) legacy channel metadata describes omitted versus explicit strict send-ban [0.04ms]
+
+lib/protocol-surface-contracts.test.ts:
+(pass) protocol surface contracts > freezes every WKProto primary encoder layout [1.36ms]
+(pass) protocol surface contracts > matches WKProto header, scalar, string, version, and size authorities [0.24ms]
+(pass) protocol surface contracts > matches the WebSocket carrier handshake, framing, and control boundary [0.21ms]
+(pass) protocol surface contracts > records the actual JSON-RPC bridge instead of the declared-only schema [0.42ms]
+(pass) protocol surface contracts > keeps the compatibility encryption algorithm and runtime ordering source-aligned [0.25ms]
+(pass) protocol surface contracts > matches webhook names, payload shapes, delivery semantics, and defaults [0.60ms]
+(pass) protocol surface contracts > publishes concise bilingual pages without pretending protocols are WuKongIM HTTP API [0.81ms]
+
+lib/mermaid-diagrams.test.ts:
+(pass) Mermaid diagrams > uses the Fumadocs Beautiful Mermaid integration [1.45ms]
+(pass) Mermaid diagrams > keeps every published Mermaid fence syntactically valid [559.64ms]
+
+lib/product-http-complete-openapi.test.ts:
+(pass) complete WuKongIM HTTP API OpenAPI contract > matches all 47 runtime registrations plus two disabled historical CMD contracts [3.58ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > records the actual unauthenticated and maintenance-fenced boundary [0.12ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > preserves profile operation IDs, tags, and generated documentation URLs [0.18ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > adds reviewed examples and runtime semantics to the localized complete contract [1.61ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > encodes runtime request branches as executable JSON Schema [14.92ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > corrects the quickstart sync profile drift in the complete contract [2.35ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > models the full parser instead of repeating the three narrow profiles [0.15ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > preserves event-sync parser bounds and header-only red-dot flags [2.82ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > matches every documented JSON request field to the runtime request DTO [2.06ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > explains every query and JSON-body parameter in both published locales [3.39ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > explains every structured response field in both published locales [2.60ms]
+(pass) complete WuKongIM HTTP API OpenAPI contract > keeps compatibility-only parser behavior visible instead of normalizing it away [0.11ms]
+(pass) plugin-defined HTTP extension route is inventoried separately from core JSON operations [0.38ms]
+
+lib/wukongim-sdk-reader-contract.test.ts:
+(pass) reader-first WuKongIMSDK documentation > publishes one task-oriented path for every maintained platform [4.29ms]
+(pass) reader-first WuKongIMSDK documentation > uses advanced subpages only for features documented on that platform [0.65ms]
+(pass) reader-first WuKongIMSDK documentation > removes superseded tutorial routes instead of keeping duplicate pages [1.30ms]
+(pass) reader-first WuKongIMSDK documentation > pins the documented stable version once at each platform entry and quickstart [2.40ms]
+(pass) reader-first WuKongIMSDK documentation > keeps the first-message examples aligned with platform readiness and syntax [0.40ms]
+(pass) reader-first WuKongIMSDK documentation > keeps internal audit vocabulary out of the public full-SDK path [4.96ms]
+(pass) reader-first WuKongIMSDK documentation > explains unfamiliar terms in plain language and keeps EasySDK examples separate [2.19ms]
+
+lib/rsc-refresh-urls.test.ts:
+(pass) RSC refresh URL inventory > maps eligible static pages to one deterministic fixed-origin URL list [0.19ms]
+(pass) RSC refresh URL inventory > fails closed on unsafe, duplicate, missing, or unbounded route inventories [1.28ms]
+(pass) RSC refresh URL inventory > validates exact formatting, origin, paths, ordering, uniqueness, and completeness [0.15ms]
+(pass) RSC refresh URL inventory > scans a real export and rewrites the same inventory bytes [2.71ms]
+
+lib/fumadocs-openapi-structure.test.ts:
+(pass) Fumadocs OpenAPI reference structure > uses the documented operation-per-page, tag-grouped generator mode [0.28ms]
+(pass) Fumadocs OpenAPI reference structure > publishes one bilingual page for every operation under its tag [3.31ms]
+(pass) Fumadocs OpenAPI reference structure > exposes a useful table of contents and caller boundary on every operation page [5.75ms]
+(pass) Fumadocs OpenAPI reference structure > keeps tag routes as concise generated indexes [0.70ms]
+
+lib/developer-contracts.test.ts:
+(pass) Phase 12 developer contracts > builds a reproducible compatibility snapshot from build identity [0.17ms]
+(pass) Phase 12 developer contracts > fails closed when the verification receipt tuple drifts [0.04ms]
+(pass) Phase 12 developer contracts > binds every receipt identity field to the current build tuple [0.12ms]
+(pass) Phase 12 developer contracts > fails closed when the verification receipt is malformed [0.04ms]
+(pass) Phase 12 developer contracts > rejects extra receipt fields instead of partially trusting them [0.03ms]
+(pass) Phase 12 developer contracts > defaults to unverified when no verification receipt is supplied [0.01ms]
+(pass) Phase 12 developer contracts > resolves source identity from explicit and common static-host build variables [0.02ms]
+(pass) Phase 12 developer contracts > keeps the public HTTP fragment intentionally limited to the golden path [0.03ms]
+(pass) Phase 12 developer contracts > documents every wire ReasonCode name and value in exact numeric order [0.38ms]
+(pass) Phase 12 developer contracts > rejects explicit Go ReasonCode value drift even when names stay unchanged [0.04ms]
+(pass) Phase 12 developer contracts > renders shared facts into LLM-friendly Markdown without test internals [0.23ms]
+(pass) Phase 12 developer contracts > accepts only the attestation file input at the public build boundary [0.26ms]
+
+lib/javascript-quickstart-example.test.ts:
+(pass) JavaScript Web quickstart example > stays small, pinned, and runnable with standard Node.js tooling [0.78ms]
+(pass) JavaScript Web quickstart example > keeps WuKongIM HTTP API behind the local service [0.61ms]
+(pass) tutorial text messages > can be recovered by the runnable Web example in both languages [0.78ms]
+
+lib/openapi-integration.test.ts:
+(pass) Fumadocs OpenAPI integration > pins a Fumadocs OpenAPI release compatible with the current UI runtime [0.14ms]
+(pass) Fumadocs OpenAPI integration > keeps every published operation tagged and safe for generated examples [0.08ms]
+(pass) Fumadocs OpenAPI integration > wires the server preload, localized UI, stylesheet, and disabled playground [0.31ms]
+(pass) Fumadocs OpenAPI integration > keeps contract documents and publication metadata in one typed registry [5.07ms]
+(pass) Fumadocs OpenAPI integration > generates bilingual operation pages from the complete contract [0.69ms]
+(pass) Fumadocs OpenAPI integration > applies the Chinese text overlay without duplicating operation structure [1.07ms]
+(pass) Fumadocs OpenAPI integration > derives endpoint Markdown exports from the OpenAPI schemas [5.00ms]
+(pass) Fumadocs OpenAPI integration > keeps generation deterministic and generates concise tag indexes [1.41ms]
+
+lib/easy-sdk-cpp-contract.test.ts:
+(pass) C++ EasySDK vcpkg and source tutorial > publishes both locales with independent SDK source and vcpkg registry pins [1.43ms]
+
+ 213 pass
+ 0 fail
+ 8831 expect() calls
+Ran 213 tests across 31 files. [1.52s]
