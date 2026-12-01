@@ -37,3 +37,8 @@
 - [x] M09：运行全范围 Go 门禁、站点门禁与 FLOW 契约，11 条首轮失败收敛为 0。
 - [x] M10：提交 v3.0.0 合并并推送 origin/main，验证双父提交可达与远端一致。
 - [x] M11：编译并拉起本地单机集群，完成产品 API、业务链路、Manager 与网关协议冒烟。
+
+## 子任务（第三轮：JSSDK 整合与两端切换，2026-12-01）
+
+- [x] M12：把两端 `src/imSDK` 的定制合并进 `WuKongIMJSSDK`（基线 `533a60c`），保留 v6/持久入站/多实例/重连契约，并保留上游 message editing、EVENT 能力；`dev` `05fa793`、`2f45163`。
+- [x] M13：两端改为 `file:` 本地依赖、删除私有副本（mobile 96 TS/TSX + 16 cjs、desktop 6 模块），审计 3.0.0 产品 API 与 SDK 用法，结论见 `workLog/M13.md`。
